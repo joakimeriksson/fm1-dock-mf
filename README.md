@@ -8,7 +8,7 @@ the factory takes no work from it and writes nothing to it. Plan: *FM-1 Module F
 - `tools/check_module.py NAME`: is it ready? Build and size, the harness under the sanitizers, fm1-emu
   ([CLAUDE.md](CLAUDE.md) has every check). CI runs it on every pull request here that touches a module.
 - `agents/` and `tools/factory.py`: the triage, planner, builder, fixer and reviewer agents, run as headless Claude Code on a
-  maintainer's Mac ([agents/README.md](agents/README.md)). Requests are issues here, labelled `module-request`; the maintainer approves a spec with `agent-ready`, and listens before merging.
+  maintainer's Mac ([agents/README.md](agents/README.md)). Requests are issues here, labelled `module-request`; the maintainer approves a spec with `agent-ready`, and listens before merging. To improve a module, comment on the same issue and add `next-round`: the next round's spec (with its own `[budget]`) is approved the same way.
 
 ```sh
 export FM1_DOCK=~/work/fm1-dock               # a checkout of fm1-dock

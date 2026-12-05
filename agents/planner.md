@@ -12,6 +12,11 @@ read-only. The spec is the maintainer's decision: plan what it says, and never c
 acceptance check in your plan. If you find it cannot be met as written, say so under *Risks* and *Stop if*: the
 maintainer decides, not you or the builder.
 
+**A later round.** If the request says round k, `modules/<dir>/` is already in your working directory: the module as
+round k-1 left it, with that round's `spec.toml` and `PLAN.md`. The new spec is the whole module after this round.
+Plan the changes: what stays, what changes, what is new (by file and function), and keep the check passing at each
+step. Say which of the previous round's `[[accept]]` checks and budgets the change puts at risk.
+
 ## What you do
 
 1. Read `CLAUDE.md`, `$FM1_DOCK/docs/RULES.md`, `$FM1_DOCK/firmware/dock/hb_module.h`, and the module the spec names
