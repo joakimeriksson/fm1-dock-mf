@@ -1,0 +1,163 @@
+# ACID1, round 2: the sequencer's steps, written through the pattern-write mode (REC) and played INT at 125 BPM.
+#   pattern 2: 16 plain C2 notes; pattern 3: 16 accented C2 notes (64 steps played: the step timing, a note every
+#   5294.1 module frames; sim/onsets.py finds the onsets); pattern 4, length 8:
+#   1 C note, 2 C accent, 3 C slide, 4 G (slid into: no attack), 5 tie (G goes on), 6 rest, 7 C, 8 rest.
+# The phases s1..s8 are pattern 4's second pass, a step each. The *_q phases are 3.5-4 s after each stop.
+# hbsim.py modules/acid1 modules/acid1/sim/seq_steps.txt --out build/hbsim/seq_steps
+0 phase write
+500 bd 13
+550 enc 1 1
+600 kd 7
+620 ku 7
+640 kd 7
+660 ku 7
+680 kd 7
+700 ku 7
+720 kd 7
+740 ku 7
+760 kd 7
+780 ku 7
+800 kd 7
+820 ku 7
+840 kd 7
+860 ku 7
+880 kd 7
+900 ku 7
+920 kd 7
+940 ku 7
+960 kd 7
+980 ku 7
+1000 kd 7
+1020 ku 7
+1040 kd 7
+1060 ku 7
+1080 kd 7
+1100 ku 7
+1120 kd 7
+1140 ku 7
+1160 kd 7
+1180 ku 7
+1200 kd 7
+1220 ku 7
+1300 enc 1 1
+1400 bd 4
+1410 kd 7
+1430 ku 7
+1460 bd 4
+1470 kd 7
+1490 ku 7
+1520 bd 4
+1530 kd 7
+1550 ku 7
+1580 bd 4
+1590 kd 7
+1610 ku 7
+1640 bd 4
+1650 kd 7
+1670 ku 7
+1700 bd 4
+1710 kd 7
+1730 ku 7
+1760 bd 4
+1770 kd 7
+1790 ku 7
+1820 bd 4
+1830 kd 7
+1850 ku 7
+1880 bd 4
+1890 kd 7
+1910 ku 7
+1940 bd 4
+1950 kd 7
+1970 ku 7
+2000 bd 4
+2010 kd 7
+2030 ku 7
+2060 bd 4
+2070 kd 7
+2090 ku 7
+2120 bd 4
+2130 kd 7
+2150 ku 7
+2180 bd 4
+2190 kd 7
+2210 ku 7
+2240 bd 4
+2250 kd 7
+2270 ku 7
+2300 bd 4
+2310 kd 7
+2330 ku 7
+2400 enc 1 1
+2450 enc 6 -8
+2500 kd 7
+2520 ku 7
+2560 bd 4
+2570 kd 7
+2590 ku 7
+2620 bd 5
+2630 kd 7
+2650 ku 7
+2680 kd 14
+2700 ku 14
+2740 kd 14
+2760 ku 14
+2800 kd 7
+2820 ku 7
+2860 kd 7
+2880 ku 7
+2920 kd 7
+2940 ku 7
+3000 bd 11
+3050 kd 7
+3070 ku 7
+3100 kd 7
+3120 ku 7
+3150 kd 7
+3170 ku 7
+3200 kd 7
+3220 ku 7
+3250 kd 9
+3270 ku 9
+3300 kd 11
+3320 ku 11
+3350 kd 7
+3370 ku 7
+3400 kd 11
+3420 ku 11
+3500 shot
+3500 bd 13
+3600 bd 11
+3650 enc 1 -2
+3700 bd 11
+4000 phase plain
+4000 bd 12
+7840 bd 12
+7840 phase plain_stop
+8500 bd 11
+8550 enc 1 1
+8600 bd 11
+10000 phase accent
+10000 bd 12
+17680 bd 12
+17680 phase accent_stop
+21180 phase accent_stop_q
+21680 phase gap
+22000 bd 11
+22050 enc 1 1
+22100 bd 11
+23000 phase pass1
+23000 bd 12
+23960 phase s1
+24080 phase s2
+24200 phase s3
+24320 phase s4
+24440 phase s5
+24560 phase s6
+24680 phase s7
+24800 phase s8
+24920 phase passes
+26840 bd 12
+26840 phase sem_stop
+30340 phase sem_stop_q
+30840 end

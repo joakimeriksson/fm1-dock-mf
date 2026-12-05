@@ -1,26 +1,44 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* ACID1: a TB-303-style bass line voice (dsp/acid_voice.c: the ATEK303 voice, Open303 with ATEK's oscillator, diode
- * ladder and analog extras) as a fm1-dock module. One voice, last-note priority: a note played while another is held
- * slides to it without a new attack; letting go goes back to the newest note still held. Velocity >= 100 is accented.
- *   KNOB1..4     CUTOFF, RESO, ENV MOD, DECAY
- *   SELECT       ACCENT      ALGORITHM  TUNING (+-12 semitones)      PRESETS  SLIDE (EDIT held: EXTRAS)
- *   FX           SAW / SQUARE                                         ARP      all notes off
- *   MIDI CC      3 tuning, 5 slide time, 70 wave, 71 resonance, 72 decay, 74 cutoff, 75 env mod, 76 accent,
- *                77 extras (drift, DAC error, OTA and output saturation; 0 off), 64 sustain, 120 / 123 all off
- * The main loop (note, cc, ui) only queues events; render() takes them, so the voice is touched in the audio
- * interrupt alone. */
+/* ACID1: a TB-303-style bass line (dsp/acid_voice.c: the ATEK303 voice, Open303 with ATEK's oscillator, diode ladder
+ * and analog extras) with a 16-step sequencer of its own (seq.c), as a fm1-dock module. One voice, last-note
+ * priority: a note played while another is held slides to it without a new attack; letting go goes back to the newest
+ * note still held. Velocity >= 100 is accented.
+ *
+ * The panel is the module's (HB_F_PANEL). Three pages:
+ *   always       KNOB1..4 CUTOFF, RESO, ENV MOD, DECAY; FX SAW / SQUARE; ARP all notes off (and stop);
+ *                PLAY play / stop (from step 1); REC pattern write in / out; SEQ the sequencer page in / out
+ *   play         keys play (OCT- / OCT+ the octave); while the sequencer plays a key transposes it (C2 = none)
+ *                SELECT ACCENT   ALGORITHM TUNING (+-12 st)   PRESETS SLIDE (EDIT held: EXTRAS)
+ *   SEQ page     SELECT TEMPO (60-200 BPM)   ALGORITHM PATTERN (1-8, changes at the pattern's end)
+ *                PRESETS LENGTH (1-16)       GLO the clock: INT / EXT (MIDI clock)
+ *   REC (write)  SELECT the step   ALGORITHM the pattern   PRESETS the length   SEQ the pass: pitch / time
+ *                pitch pass: keys C4..C5 write the step's key (heard) and go on; OCT- DOWN, OCT+ UP, ENV ACCENT,
+ *                  LFO SLIDE are toggled first and written with the key
+ *                time pass: C4 NOTE, D4 TIE, E4 REST, and on
+ *   MIDI         CC 3 tuning, 5 slide time, 70 wave, 71 resonance, 72 decay, 74 cutoff, 75 env mod, 76 accent,
+ *                77 extras (drift, DAC error, OTA and output saturation; 0 off), 64 sustain, 120 / 123 all off;
+ *                FA start, FB continue, FC stop, F8 the clock in EXT (6 a step); a note while the sequencer plays
+ *                transposes it
+ * The patterns, the tempo and the knobs are kept in the module's record (saved when nothing sounds).
+ * Threads: the main loop (note, cc, ui, draw) queues events and writes the patterns; render() takes the events, runs
+ * the sequencer and the voice; realtime MIDI (HB_F_MIDI_RT) comes in the audio interrupt, just before render(). */
 #include "hb_module.h"
 #include "acid_voice.h"
+#include "seq.h"
 
 #define SR 44117.647f                           /* 24 MHz / 544 */
 #define BLOCK 256u
-#define OUT_GAIN 8192.0f                     /* the voice's about -1..1 to Q15 */
-#define SET_MAGIC 0x31444341u                   /* "ACD1" */
+#define OUT_GAIN 31900.0f                       /* the voice's about -1..1 to Q15: an accent at -6 dBFS (default panel) */
+#define REC_MAGIC 0x32444341u                   /* "ACD2" */
+#define REC_SIZE (4u + 9u + SEQ_REC_SIZE)       /* 184 bytes of the record's 240 */
+#define OLD_MAGIC 0x31444341u                   /* round 1's "ACD1": 16 bytes, the knobs */
 #define C_ACC HB_RGB(255, 200, 40)
 #define C_WHITE 0xFFFFu
 #define C_GREY HB_RGB(110, 110, 110)
 #define C_DIM HB_RGB(50, 50, 50)
+#define C_RED HB_RGB(230, 40, 40)
 #define C_BLACK 0u
+#define VR(x) (*(volatile __typeof__(x) *)&(x))  /* a field the other side writes */
 
 enum { CTL_CUTOFF, CTL_RESO, CTL_ENVMOD, CTL_DECAY, CTL_ACCENT, CTL_TUNING, CTL_SLIDE, CTL_EXTRAS, CTL_WAVE, N_CTL };
 static const uint8_t CTL_CC[N_CTL] = {74, 71, 75, 72, 76, 3, 5, 77, 70};
@@ -31,13 +49,13 @@ static const char *const CTL_NAME[N_CTL] = {"CUTOFF", "RESO", "ENV MOD", "DECAY"
                                             "WAVE"};
 
 static const hb_host_t *H;
-static struct { uint32_t magic; uint8_t v[N_CTL]; uint8_t pad[3]; } set;
+static uint8_t v[N_CTL];                        /* the knobs */
+static uint8_t rec[REC_SIZE];
 static uint32_t dirty, t_save, edit_held;
-static uint8_t drawn[N_CTL];
-static uint32_t drawn_ok, drawn_note = ~0u;
+static seq_t seq;
 
 /* ---------------------------------------------------------------- the event ring: main loop -> render --- */
-enum { EV_ON = 1, EV_OFF, EV_CTL, EV_PEDAL, EV_ALLOFF };
+enum { EV_ON = 1, EV_OFF, EV_CTL, EV_PEDAL, EV_ALLOFF, EV_START, EV_STOP };
 #define RING 64u
 static volatile uint32_t ring[RING];
 static volatile uint32_t r_head;                /* written by the main loop only */
@@ -56,7 +74,7 @@ static ac_voice_t voice;
 static float mono[BLOCK];
 #define STACK 16
 static struct { uint8_t note, acc, sus; } stk[STACK];
-static int n_stk, cur_note = -1, pedal;
+static int n_stk, cur_note = -1, pedal, seq_owns;
 static volatile uint32_t playing;               /* the note sounding + 1 (0: none), for the screen */
 
 static void stk_remove(int i)
@@ -93,6 +111,11 @@ static void take(uint32_t e)
     int i;
     switch (kind) {
     case EV_ON:
+        if (seq.running) {                      /* the sequencer plays: the note transposes it (C2: none) */
+            int32_t t = (int32_t)a - 36;
+            seq.transpose = (int8_t)(t < -24 ? -24 : t > 24 ? 24 : t);
+            break;
+        }
         if ((i = stk_find(a)) >= 0)
             stk_remove(i);
         if (n_stk == STACK)
@@ -110,7 +133,8 @@ static void take(uint32_t e)
             else
                 stk_remove(i);
         }
-        restack();
+        if (!seq_owns)
+            restack();
         break;
     case EV_PEDAL:
         pedal = b >= 64u;
@@ -118,12 +142,20 @@ static void take(uint32_t e)
             for (i = n_stk - 1; i >= 0; i--)
                 if (stk[i].sus)
                     stk_remove(i);
-            restack();
+            if (!seq_owns)
+                restack();
         }
         break;
     case EV_ALLOFF:
+        seq_stop(&seq);
         n_stk = 0;
         restack();
+        break;
+    case EV_START:
+        seq_start(&seq, (int)a);
+        break;
+    case EV_STOP:
+        seq_stop(&seq);
         break;
     case EV_CTL:
         if (a < N_CTL)
@@ -137,41 +169,98 @@ static void take(uint32_t e)
         break;
     }
 }
+static void voice_out(int32_t *out, uint32_t m)  /* m (<= BLOCK) frames of the voice, added */
+{
+    uint32_t i;
+    if (!m)
+        return;
+    ac_render(&voice, mono, m);
+    for (i = 0; i < m; i++) {
+        float q = mono[i] * OUT_GAIN;
+        int32_t s;
+        if (!(q == q))                          /* NaN */
+            q = 0.0f;
+        q = q > 32767.0f ? 32767.0f : q < -32767.0f ? -32767.0f : q;
+        s = (int32_t)q;
+        out[0] += s;
+        out[1] += s;
+        out += 2;
+    }
+}
 static void render(int32_t *out, uint32_t n)
 {
-    uint32_t t = r_tail, i;
+    uint32_t t = r_tail;
     while (t != r_head) {
         take(ring[t & (RING - 1u)]);
         t++;
         r_tail = t;
     }
     while (n) {
-        uint32_t m = n > BLOCK ? BLOCK : n;
-        ac_render(&voice, mono, m);
-        for (i = 0; i < m; i++) {
-            float q = mono[i] * OUT_GAIN;
-            int32_t s;
-            if (!(q == q))                      /* NaN */
-                q = 0.0f;
-            q = q > 32767.0f ? 32767.0f : q < -32767.0f ? -32767.0f : q;
-            s = (int32_t)q;
-            out[0] += s;
-            out[1] += s;
-            out += 2;
+        uint32_t m = n > BLOCK ? BLOCK : n, pos = 0;
+        seq_ev_t ev[8];
+        int ne, k;
+        if (seq.running && !seq_owns) {         /* the sequencer starts: the live notes go */
+            n_stk = 0;
+            restack();
+            seq_owns = 1;
         }
+        ne = seq_block(&seq, m, ev, 8);
+        /* the block split at each event: a step starts on its own frame */
+        for (k = 0; k < ne; k++) {
+            uint32_t off = ev[k].off < m ? ev[k].off : m;
+            if (off > pos) {
+                voice_out(out + 2u * pos, off - pos);
+                pos = off;
+            }
+            ac_gate(&voice, ev[k].on, ev[k].note, ev[k].acc, 0);
+            playing = ev[k].on ? ev[k].note + 1u : 0u;
+        }
+        voice_out(out + 2u * pos, m - pos);
+        if (!seq.running && !seq.gate)
+            seq_owns = 0;
+        out += 2u * m;
         n -= m;
     }
 }
 
+/* realtime MIDI, in the audio interrupt (HB_F_MIDI_RT); the rest in the main loop */
+static void note(uint32_t ch, uint32_t key, uint32_t vel);
+static void cc(uint32_t ch, uint32_t num, uint32_t val);
+static void midi(uint32_t st, uint32_t d1, uint32_t d2)
+{
+    switch (st) {
+    case 0xF8u: seq_clock(&seq); return;
+    case 0xFAu: seq_start(&seq, 1); return;
+    case 0xFBu: seq_start(&seq, 0); return;
+    case 0xFCu: seq_stop(&seq); return;
+    default: break;
+    }
+    switch (st & 0xF0u) {
+    case 0x90u: note(st & 15u, d1, d2); break;
+    case 0x80u: note(st & 15u, d1, 0); break;
+    case 0xB0u: cc(st & 15u, d1, d2); break;
+    default: break;
+    }
+}
+
 /* ---------------------------------------------------------------- the main loop's side --- */
+enum { PG_PLAY, PG_SEQ, PG_WRITE };
+static uint32_t page, wpass, wcur, woct = 1, wacc, wsld;
+static int32_t oct;
+static uint8_t key_held[27];                    /* the note each panel key plays + 1 */
+
+static void touch(void)
+{
+    dirty = 1;
+    t_save = H->ms();
+}
 static void set_ctl(uint32_t k, int32_t val)
 {
     if (val < 0) val = 0;
     if (val > 127) val = 127;
-    set.v[k] = (uint8_t)val;
+    v[k] = (uint8_t)val;
     post(EV_CTL, k, (uint32_t)val);
-    dirty = 1;
-    t_save = H->ms();
+    touch();
 }
 static void note(uint32_t ch, uint32_t key, uint32_t vel)
 {
@@ -183,6 +272,7 @@ static void note(uint32_t ch, uint32_t key, uint32_t vel)
     else
         post(EV_OFF, key, 0);
 }
+static void play_entry(uint32_t n, uint32_t vel) { note(0, n & 127u, vel); }
 static void cc(uint32_t ch, uint32_t num, uint32_t val)
 {
     uint32_t k;
@@ -199,29 +289,153 @@ static void cc(uint32_t ch, uint32_t num, uint32_t val)
         }
 }
 
+static int32_t clampi(int32_t x, int32_t lo, int32_t hi) { return x < lo ? lo : x > hi ? hi : x; }
+static seq_pat_t *wpat(void) { return &seq.pat[seq.next]; }
+static void w_next(void)                        /* the write cursor on, within the pattern's length */
+{
+    wcur = wcur + 1u >= wpat()->len ? 0 : wcur + 1u;
+}
+static void key_down(uint32_t k, int32_t arg)
+{
+    uint32_t n;
+    if (page == PG_WRITE) {
+        seq_pat_t *p = wpat();
+        if (wcur >= p->len)
+            wcur = 0;
+        if (wpass == 0) {
+            if (k < 7u || k > 19u)
+                return;
+            p->pitch[wcur] = SEQ_PITCH(k - 7u, woct, wacc, wsld);
+            if (p->time[wcur] == SEQ_REST)      /* a pitch written to a rest makes it a note */
+                p->time[wcur] = SEQ_NOTE;
+            n = (uint32_t)(36 + 12 * ((int32_t)woct - 1) + (int32_t)k - 7);
+            post(EV_ON, n, wacc ? 127u : 90u);  /* heard while the key is held */
+            key_held[k] = (uint8_t)(n + 1u);
+            woct = 1;
+            wacc = wsld = 0;
+        } else {
+            if (k == 7u) p->time[wcur] = SEQ_NOTE;
+            else if (k == 9u) p->time[wcur] = SEQ_TIE;
+            else if (k == 11u) p->time[wcur] = SEQ_REST;
+            else return;
+        }
+        w_next();
+        touch();
+        return;
+    }
+    n = (uint32_t)clampi(53 + 12 * oct + (int32_t)k, 0, 127);
+    key_held[k] = (uint8_t)(n + 1u);
+    post(EV_ON, n, arg > 0 ? (uint32_t)arg : 100u);
+}
+static void key_up(uint32_t k)
+{
+    if (key_held[k]) {
+        post(EV_OFF, key_held[k] - 1u, 0);
+        key_held[k] = 0;
+    }
+}
+static void enc(uint32_t id, int32_t arg)
+{
+    seq_pat_t *p = wpat();
+    switch (id) {
+    case HB_ENC_KNOB1: set_ctl(CTL_CUTOFF, v[CTL_CUTOFF] + 2 * arg); return;
+    case HB_ENC_KNOB2: set_ctl(CTL_RESO, v[CTL_RESO] + 2 * arg); return;
+    case HB_ENC_KNOB3: set_ctl(CTL_ENVMOD, v[CTL_ENVMOD] + 2 * arg); return;
+    case HB_ENC_KNOB4: set_ctl(CTL_DECAY, v[CTL_DECAY] + 2 * arg); return;
+    default: break;
+    }
+    if (page == PG_PLAY) {
+        if (id == HB_ENC_SELECT) set_ctl(CTL_ACCENT, v[CTL_ACCENT] + 4 * arg);
+        else if (id == HB_ENC_ALGORITHM) set_ctl(CTL_TUNING, v[CTL_TUNING] + arg);
+        else if (id == HB_ENC_PRESETS) {
+            if (edit_held) set_ctl(CTL_EXTRAS, v[CTL_EXTRAS] + 4 * arg);
+            else set_ctl(CTL_SLIDE, v[CTL_SLIDE] + 4 * arg);
+        }
+        return;
+    }
+    if (id == HB_ENC_SELECT) {
+        if (page == PG_SEQ)
+            seq_set_bpm(&seq, (uint32_t)clampi(seq.bpm + arg, SEQ_BPM_MIN, SEQ_BPM_MAX));
+        else
+            wcur = (uint32_t)clampi((int32_t)wcur + arg, 0, p->len - 1);
+    } else if (id == HB_ENC_ALGORITHM) {
+        seq.next = (uint8_t)clampi(seq.next + arg, 0, SEQ_PATS - 1);
+        if (wcur >= wpat()->len)
+            wcur = 0;
+    } else if (id == HB_ENC_PRESETS) {
+        p->len = (uint8_t)clampi(p->len + arg, 1, SEQ_STEPS);
+        if (wcur >= p->len)
+            wcur = p->len - 1u;
+    } else
+        return;
+    touch();
+}
 static void ui(uint32_t ev, int32_t arg)
 {
     uint32_t id = HB_EV_ID(ev);
     switch (HB_EV_KIND(ev)) {
     case HB_EV_ENC:
-        switch (id) {
-        case HB_ENC_KNOB1: set_ctl(CTL_CUTOFF, set.v[CTL_CUTOFF] + 2 * arg); break;
-        case HB_ENC_KNOB2: set_ctl(CTL_RESO, set.v[CTL_RESO] + 2 * arg); break;
-        case HB_ENC_KNOB3: set_ctl(CTL_ENVMOD, set.v[CTL_ENVMOD] + 2 * arg); break;
-        case HB_ENC_KNOB4: set_ctl(CTL_DECAY, set.v[CTL_DECAY] + 2 * arg); break;
-        case HB_ENC_SELECT: set_ctl(CTL_ACCENT, set.v[CTL_ACCENT] + 4 * arg); break;
-        case HB_ENC_ALGORITHM: set_ctl(CTL_TUNING, set.v[CTL_TUNING] + arg); break;
-        case HB_ENC_PRESETS:
-            if (edit_held) set_ctl(CTL_EXTRAS, set.v[CTL_EXTRAS] + 4 * arg);
-            else set_ctl(CTL_SLIDE, set.v[CTL_SLIDE] + 4 * arg);
-            break;
-        default: break;
-        }
+        enc(id, arg);
+        return;
+    case HB_EV_KEY_DOWN:
+        if (id < 27u)
+            key_down(id, arg);
+        return;
+    case HB_EV_KEY_UP:
+        if (id < 27u)
+            key_up(id);
         return;
     case HB_EV_BTN_DOWN:
-        if (id == HB_BTN_FX) set_ctl(CTL_WAVE, set.v[CTL_WAVE] >= 64u ? 0 : 127);
-        else if (id == HB_BTN_EDIT) edit_held = 1;
-        else if (id == HB_BTN_ARP) post(EV_ALLOFF, 0, 0);
+        switch (id) {
+        case HB_BTN_FX: set_ctl(CTL_WAVE, v[CTL_WAVE] >= 64u ? 0 : 127); break;
+        case HB_BTN_EDIT: edit_held = 1; break;
+        case HB_BTN_ARP: post(EV_ALLOFF, 0, 0); break;
+        case HB_BTN_PLAY:
+            if (page == PG_WRITE)
+                page = PG_PLAY;
+            if (VR(seq.running))
+                post(EV_STOP, 0, 0);
+            else
+                post(EV_START, 1, 0);
+            break;
+        case HB_BTN_REC:
+            if (page == PG_WRITE)
+                page = PG_PLAY;
+            else {
+                post(EV_STOP, 0, 0);
+                page = PG_WRITE;
+                wpass = 0;
+                wcur = 0;
+                woct = 1;
+                wacc = wsld = 0;
+            }
+            break;
+        case HB_BTN_SEQ:
+            if (page == PG_WRITE) {
+                wpass ^= 1u;
+                wcur = 0;
+            } else
+                page = page == PG_SEQ ? PG_PLAY : PG_SEQ;
+            break;
+        case HB_BTN_GLO:
+            if (page == PG_SEQ) {
+                post(EV_STOP, 0, 0);
+                seq.src = seq.src == SEQ_INT ? SEQ_EXT : SEQ_INT;
+                touch();
+            }
+            break;
+        case HB_BTN_OCT_DOWN:
+            if (page == PG_WRITE) woct = woct == 0 ? 1 : 0;
+            else if (oct > -2) oct--;
+            break;
+        case HB_BTN_OCT_UP:
+            if (page == PG_WRITE) woct = woct == 2 ? 1 : 2;
+            else if (oct < 2) oct++;
+            break;
+        case HB_BTN_ENV: if (page == PG_WRITE) wacc ^= 1u; break;
+        case HB_BTN_LFO: if (page == PG_WRITE) wsld ^= 1u; break;
+        default: break;
+        }
         return;
     case HB_EV_BTN_UP:
         if (id == HB_BTN_EDIT) edit_held = 0;
@@ -230,85 +444,239 @@ static void ui(uint32_t ev, int32_t arg)
     }
 }
 
+/* ---------------------------------------------------------------- the screen --- */
+static const char *const NN[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+static uint32_t drawn_ok, drawn_box[8], drawn_head, drawn_strip, drawn_info, drawn_help, drawn_led;
+
 static char *put_s(char *p, const char *s) { while (*s) *p++ = *s++; *p = 0; return p; }
-static char *put_i(char *p, int32_t v)
+static char *put_i(char *p, int32_t x)
 {
     uint32_t u;
-    if (v < 0) { *p++ = '-'; v = -v; }
-    u = (uint32_t)v;
+    if (x < 0) { *p++ = '-'; x = -x; }
+    u = (uint32_t)x;
     if (u >= 100u) *p++ = (char)('0' + u / 100u % 10u);
     if (u >= 10u) *p++ = (char)('0' + u / 10u % 10u);
     *p++ = (char)('0' + u % 10u);
     *p = 0;
     return p;
 }
-static int32_t tune_st(uint32_t v)              /* the tuning as the voice has it, rounded to a semitone */
+static char *put_note(char *p, uint32_t n)
 {
-    int32_t x = (int32_t)v - 64;
-    return x < 0 ? (x * 12 - 32) / 64 : (x * 12 + 31) / 63;
+    p = put_s(p, NN[n % 12u]);
+    return put_i(p, (int32_t)(n / 12u) - 1);
 }
-static void draw_ctl(uint32_t k)
+static int32_t tune_st(uint32_t x)              /* the tuning as the voice has it, rounded to a semitone */
+{
+    int32_t d = (int32_t)x - 64;
+    return d < 0 ? (d * 12 - 32) / 64 : (d * 12 + 31) / 63;
+}
+/* box k (0..7): its name, its value as text and a bar (bar: 0..127, -1 none) */
+static void draw_box(uint32_t k, const char *name, const char *t, int32_t bar)
 {
     static const int32_t X[4] = {4, 63, 122, 181};
     int32_t x = X[k & 3u], y = k < 4u ? 56 : 128;
-    uint32_t v = set.v[k];
-    char t[12], *q = t;
     H->fill(x, y, 56, 64, C_BLACK);
-    H->text(x, y, 56, 0, CTL_NAME[k], C_GREY, 1);
-    if (k == CTL_TUNING) {
-        int32_t st = tune_st(v);
-        if (st > 0) *q++ = '+';
-        q = put_i(q, st);
-        put_s(q, " ST");
-    } else if (k == CTL_EXTRAS && !v)
-        put_s(t, "OFF");
-    else
-        put_i(t, (int32_t)v);
+    H->text(x, y, 56, 0, name, C_GREY, 1);
     H->text(x, y + 22, 56, 0, t, C_WHITE, 1);
-    H->fill(x + 2, y + 46, 52, 6, C_DIM);
-    H->fill(x + 2, y + 46, (int32_t)(v * 52u / 127u), 6, C_ACC);
+    if (bar >= 0) {
+        H->fill(x + 2, y + 46, 52, 6, C_DIM);
+        H->fill(x + 2, y + 46, bar * 52 / 127, 6, C_ACC);
+    }
+}
+static void draw_boxes(void)
+{
+    uint32_t k;
+    for (k = 0; k < 8u; k++) {
+        char t[12];
+        const char *name;
+        int32_t bar = -1;
+        uint32_t val, sig;
+        if (k < 4u || page == PG_PLAY) {
+            val = v[k];
+            name = CTL_NAME[k];
+            if (k == CTL_TUNING) {
+                char *q = t;
+                int32_t st = tune_st(val);
+                if (st > 0) *q++ = '+';
+                q = put_i(q, st);
+                put_s(q, " ST");
+            } else if (k == CTL_EXTRAS && !val)
+                put_s(t, "OFF");
+            else
+                put_i(t, (int32_t)val);
+            bar = (int32_t)val;
+            sig = 0;
+        } else {
+            static const char *const SN[4] = {"TEMPO", "PATTERN", "LENGTH", "CLOCK"};
+            static const char *const WN[4] = {"STEP", "PATTERN", "LENGTH", "PASS"};
+            name = page == PG_SEQ ? SN[k - 4u] : WN[k - 4u];
+            switch (k) {
+            case 4: val = page == PG_SEQ ? seq.bpm : wcur + 1u; break;
+            case 5: val = seq.next + 1u; break;
+            case 6: val = wpat()->len; break;
+            default: val = page == PG_SEQ ? seq.src : wpass; break;
+            }
+            if (k == 7u)
+                put_s(t, page == PG_SEQ ? (val ? "EXT" : "INT") : (val ? "TIME" : "PITCH"));
+            else
+                put_i(t, (int32_t)val);
+            sig = page;
+        }
+        sig = 0x80000000u | sig << 12 | val;
+        if (drawn_box[k] != sig) {
+            draw_box(k, name, t, bar);
+            drawn_box[k] = sig;
+        }
+    }
+}
+static void draw_strip(uint32_t running, uint32_t shown)
+{
+    const seq_pat_t *p = &seq.pat[running ? seq.cur : seq.next];
+    uint32_t i, sig = 2166136261u, mark = page == PG_WRITE ? wcur : running ? shown : 99u;
+    for (i = 0; i < SEQ_STEPS; i++)
+        sig = (sig ^ p->pitch[i] ^ (uint32_t)p->time[i] << 8) * 16777619u;
+    sig = (sig ^ p->len ^ mark << 8 ^ (uint32_t)(p - seq.pat) << 16) * 16777619u;
+    if (sig == drawn_strip)
+        return;
+    drawn_strip = sig;
+    for (i = 0; i < SEQ_STEPS; i++) {
+        uint16_t c = C_BLACK;
+        int32_t x = 1 + 15 * (int32_t)i;
+        if (i < p->len)
+            c = p->time[i] == SEQ_REST ? C_DIM : p->time[i] == SEQ_TIE ? C_GREY
+                : (p->pitch[i] & SEQ_ACC) ? C_ACC : C_WHITE;
+        H->fill(x, 26, 13, 12, c);
+        if (i < p->len && (p->pitch[i] & SEQ_SLIDE))
+            H->fill(x + 9, 26, 4, 12, C_RED);
+        H->fill(x, 40, 13, 4, i == mark ? (page == PG_WRITE ? C_RED : C_ACC) : C_BLACK);
+    }
+}
+static void lights(uint32_t running)
+{
+    uint32_t w = page == PG_WRITE, sig;
+    uint32_t dn = w ? woct == 0 : oct < 0, up = w ? woct == 2 : oct > 0;
+    sig = 0x80000000u | (v[CTL_WAVE] >= 64u) | running << 1 | w << 2 | (page == PG_SEQ || (w && wpass)) << 3 |
+          (seq.src == SEQ_EXT) << 4 | dn << 5 | up << 6 | (w && wacc) << 7 | (w && wsld) << 8;
+    if (sig == drawn_led)
+        return;
+    drawn_led = sig;
+    H->led(HB_BTN_FX, sig & 1u);
+    H->led(HB_BTN_PLAY, sig >> 1 & 1u);
+    H->led(HB_BTN_REC, sig >> 2 & 1u);
+    H->led(HB_BTN_SEQ, sig >> 3 & 1u);
+    H->led(HB_BTN_GLO, sig >> 4 & 1u);
+    H->led(HB_BTN_OCT_DOWN, sig >> 5 & 1u);
+    H->led(HB_BTN_OCT_UP, sig >> 6 & 1u);
+    H->led(HB_BTN_ENV, sig >> 7 & 1u);
+    H->led(HB_BTN_LFO, sig >> 8 & 1u);
+}
+static void save_record(void)
+{
+    uint32_t k;
+    rec[0] = (uint8_t)REC_MAGIC;
+    rec[1] = (uint8_t)(REC_MAGIC >> 8);
+    rec[2] = (uint8_t)(REC_MAGIC >> 16);
+    rec[3] = (uint8_t)(REC_MAGIC >> 24);
+    for (k = 0; k < N_CTL; k++)
+        rec[4u + k] = v[k];
+    seq_pack(&seq, rec + 4u + N_CTL);
+    H->save(rec, REC_SIZE);
+    dirty = 0;
 }
 static void draw(uint32_t full)
 {
-    static const char *const NN[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-    uint32_t k, pl = playing;
+    uint32_t pl = playing, running = VR(seq.running), shown = VR(seq.shown), sig, k;
+    char t[32], *q;
     if (full || !drawn_ok) {
         H->fill(0, 0, 240, 240, C_BLACK);
-        H->text(6, 4, 120, 0, "ACID1", C_ACC, 0);
+        H->text(6, 4, 60, 0, "ACID1", C_ACC, 0);
         H->fill(0, 48, 240, 2, C_ACC);
-        H->text(4, 216, 232, 0, "FX WAVE  EDIT+PRESETS EXTRAS", C_DIM, 1);
-        for (k = 0; k < N_CTL; k++)
-            drawn[k] = (uint8_t)~set.v[k];
-        drawn_note = ~0u;
+        for (k = 0; k < 8u; k++)
+            drawn_box[k] = 0;
+        drawn_head = drawn_strip = drawn_info = drawn_help = drawn_led = 0;
         drawn_ok = 1;
     }
-    for (k = 0; k < CTL_WAVE; k++)
-        if (drawn[k] != set.v[k]) {
-            draw_ctl(k);
-            drawn[k] = set.v[k];
-        }
-    if (drawn[CTL_WAVE] != set.v[CTL_WAVE]) {
-        H->text(120, 4, 116, 0, set.v[CTL_WAVE] >= 64u ? "SQUARE" : "SAW", C_WHITE, 0);
-        drawn[CTL_WAVE] = set.v[CTL_WAVE];
+    /* the header: the wave, the clock, the transport */
+    sig = 0x80000000u | (v[CTL_WAVE] >= 64u) | seq.src << 1 | running << 2 | (page == PG_WRITE) << 3 |
+          (uint32_t)seq.bpm << 8;
+    if (sig != drawn_head) {
+        H->fill(66, 4, 174, 18, C_BLACK);
+        H->text(66, 4, 60, 0, v[CTL_WAVE] >= 64u ? "SQUARE" : "SAW", C_WHITE, 0);
+        q = put_s(t, seq.src == SEQ_EXT ? "EXT " : "INT ");
+        q = put_i(q, seq.bpm);
+        put_s(q, page == PG_WRITE ? " WRITE" : running ? " PLAY" : " STOP");
+        H->text(126, 4, 114, 0, t, running ? C_ACC : page == PG_WRITE ? C_RED : C_GREY, 0);
+        drawn_head = sig;
     }
-    if (pl != drawn_note) {
-        char t[8], *q;
+    draw_strip(running, shown);
+    draw_boxes();
+    /* the info line: the note sounding, or the step at the write cursor */
+    if (page == PG_WRITE) {
+        const seq_pat_t *p = wpat();
+        uint32_t pb = p->pitch[wcur < p->len ? wcur : 0], tm = p->time[wcur < p->len ? wcur : 0];
+        sig = 0x40000000u | wcur << 16 | pb << 8 | tm;
+        q = put_s(t, "S");
+        q = put_i(q, (int32_t)wcur + 1);
+        q = put_s(q, " ");
+        q = put_note(q, (uint32_t)(36 + 12 * ((int32_t)SEQ_OCT(pb) - 1) + (int32_t)SEQ_KEY(pb)));
+        q = put_s(q, SEQ_OCT(pb) == 0 ? " DN" : SEQ_OCT(pb) == 2 ? " UP" : "");
+        q = put_s(q, (pb & SEQ_ACC) ? " ACC" : "");
+        q = put_s(q, (pb & SEQ_SLIDE) ? " SLD" : "");
+        put_s(q, tm == SEQ_REST ? " REST" : tm == SEQ_TIE ? " TIE" : " NOTE");
+    } else {
+        int32_t tr = running ? VR(seq.transpose) : 0;
+        sig = pl | (uint32_t)(tr + 64) << 8;
+        q = t;
+        *q = 0;
+        if (pl)
+            q = put_note(q, pl - 1u);
+        if (tr) {
+            q = put_s(q, "  TR ");
+            if (tr > 0) *q++ = '+';
+            put_i(q, tr);
+        }
+    }
+    if (sig != drawn_info) {
         H->fill(0, 196, 240, 18, C_BLACK);
-        if (pl) {
-            q = put_s(t, NN[(pl - 1u) % 12u]);
-            put_i(q, (int32_t)((pl - 1u) / 12u) - 1);
-            H->text(4, 196, 120, 0, t, C_ACC, 1);
-        }
-        drawn_note = pl;
+        H->text(4, 196, 232, 0, t, page == PG_WRITE ? C_WHITE : C_ACC, 0);
+        drawn_info = sig;
     }
-    if (dirty && !pl && H->ms() - t_save > 2000u) {   /* saved when silent */
-        set.magic = SET_MAGIC;
-        H->save(&set, sizeof set);
-        dirty = 0;
+    /* the help line */
+    sig = page | wpass << 4 | (page == PG_WRITE ? woct << 8 | wacc << 12 | wsld << 13 : 0) | 0x80000000u;
+    if (sig != drawn_help) {
+        if (page == PG_WRITE && !wpass) {
+            q = put_s(t, "PITCH C4-C5:");
+            q = put_s(q, woct == 0 ? " DN" : woct == 2 ? " UP" : "");
+            q = put_s(q, wacc ? " ACC" : "");
+            put_s(q, wsld ? " SLD" : "");
+        } else
+            put_s(t, page == PG_WRITE ? "TIME C4 NOTE D4 TIE E4 REST" : page == PG_SEQ ? "GLO CLOCK  SEQ BACK"
+                     : "SEQ PAGE  REC WRITE");
+        H->fill(0, 216, 240, 22, C_BLACK);
+        H->text(4, 216, 232, 0, t, C_DIM, 1);
+        drawn_help = sig;
     }
-    H->led(HB_BTN_FX, set.v[CTL_WAVE] >= 64u);
+    lights(running);
+    hb_key0(H, 53 + 12 * oct);
+    /* the record, when nothing sounds */
+    if (dirty && !running && !pl && page != PG_WRITE && H->ms() - t_save > 2000u)
+        save_record();
 }
 
+static int load_record(void)                    /* 0: the knobs and the patterns from the record */
+{
+    uint32_t k;
+    if (H->load(rec, REC_SIZE) || (rec[0] | rec[1] << 8 | rec[2] << 16 | (uint32_t)rec[3] << 24) != REC_MAGIC)
+        return 1;
+    for (k = 0; k < N_CTL; k++)
+        if (rec[4u + k] > 127u)
+            return 1;
+    if (seq_unpack(&seq, rec + 4u + N_CTL))
+        return 1;
+    for (k = 0; k < N_CTL; k++)
+        v[k] = rec[4u + k];
+    return 0;
+}
 static int init(const hb_host_t *h)
 {
     uint32_t k;
@@ -318,23 +686,42 @@ static int init(const hb_host_t *h)
     cur_note = -1;
     pedal = 0;
     playing = 0;
+    seq_owns = 0;
     ac_init(&voice, SR);
-    if (H->load(&set, sizeof set) || set.magic != SET_MAGIC) {
-        set.magic = SET_MAGIC;
+    seq_clear(&seq);
+    if (load_record()) {
+        struct { uint32_t magic; uint8_t v[N_CTL]; uint8_t pad[3]; } old;
+        seq_clear(&seq);
+        seq_demo(&seq.pat[0]);
         for (k = 0; k < N_CTL; k++)
-            set.v[k] = CTL_DEF[k];
+            v[k] = CTL_DEF[k];
+        if (!H->load(&old, sizeof old) && old.magic == OLD_MAGIC)   /* round 1's record: its knobs */
+            for (k = 0; k < N_CTL; k++)
+                if (old.v[k] <= 127u)
+                    v[k] = old.v[k];
     }
-    for (k = 0; k < N_CTL; k++) {
-        if (set.v[k] > 127u)
-            set.v[k] = CTL_DEF[k];
-        post(EV_CTL, k, set.v[k]);
-    }
+    for (k = 0; k < N_CTL; k++)
+        post(EV_CTL, k, v[k]);
     dirty = 0;
     edit_held = 0;
+    page = PG_PLAY;
+    wpass = wcur = 0;
+    woct = 1;
+    wacc = wsld = 0;
+    oct = 0;
+    for (k = 0; k < 27u; k++)
+        key_held[k] = 0;
     drawn_ok = 0;
-    H->log("acid1: TB-303-style bass (ATEK303 voice, Open303)");
+    hb_play_entry(H, play_entry);
+    H->log("acid1: TB-303-style bass and sequencer (ATEK303 voice, Open303)");
     return 0;
 }
-static void release(void) { post(EV_ALLOFF, 0, 0); }
+static void release(void)                       /* switched away: what was not saved yet is (the sound is cut) */
+{
+    post(EV_ALLOFF, 0, 0);
+    if (dirty)
+        save_record();
+}
 
-HB_DESC = {HB_ABI, "ACID1", init, release, note, cc, render, ui, draw, 0, 0, HB_F_SCREEN, 0};
+HB_DESC = {HB_ABI, "ACID1", init, release, note, cc, render, ui, draw, 0, 0,
+           HB_F_SCREEN | HB_F_PANEL | HB_F_MIDI_RT, midi};

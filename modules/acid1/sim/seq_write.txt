@@ -1,0 +1,44 @@
+# ACID1, round 2: the pattern-write mode's screens (shot: OUT-<ms>.ppm), then the pattern written, played.
+# Pattern 2, length 4: C2 accent, D#2 slide, G2 (UP: G3), rest; the pitch pass, then the time pass.
+# hbsim.py modules/acid1 modules/acid1/sim/seq_write.txt --out build/hbsim/seq_write
+0 phase write
+300 shot
+500 bd 13
+550 enc 1 1
+600 enc 6 -12
+700 shot
+800 bd 4
+820 shot
+850 kd 7
+880 ku 7
+900 bd 5
+920 kd 10
+950 ku 10
+1000 bd 1
+1020 kd 14
+1050 ku 14
+1100 kd 7
+1130 ku 7
+1200 shot
+1300 bd 11
+1350 kd 7
+1370 ku 7
+1400 kd 7
+1420 ku 7
+1450 kd 7
+1470 ku 7
+1500 kd 11
+1520 ku 11
+1600 shot
+1700 bd 13
+1800 bd 11
+1900 shot
+2000 bd 11
+2100 phase play
+2100 bd 12
+2500 shot
+4020 bd 12
+4020 phase stopped
+4500 shot
+7520 phase stopped_q
+8020 end
