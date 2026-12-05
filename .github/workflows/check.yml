@@ -128,8 +128,7 @@ jobs:
         if: steps.tc.outputs.cache-hit != 'true'
         run: dock/tools/get_toolchain.sh ~/.jieli
 
-      - name: fm1-live at FM1_EMU (cached)
-        if: steps.which.outputs.names != ''
+      - name: fm1-live at FM1_EMU (cached)                     # always: the broken modules' slow and control need it
         id: live
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830   # v4.3.0
         with:
@@ -137,7 +136,7 @@ jobs:
           key: fm1-live-linux-x86_64-${{ env.FM1_EMU }}
 
       - name: fm1-live at FM1_EMU (built)
-        if: steps.which.outputs.names != '' && steps.live.outputs.cache-hit != 'true'
+        if: steps.live.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libasound2-dev pkg-config
