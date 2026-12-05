@@ -1675,8 +1675,7 @@ def do_tick(a, plan=False):
         try:
             st = work_state()
             update_status(open_prs=st["open_agent_prs"])
-            print(f"{FACTORY_REPO} (modules) and {FACTORY_REPO} (requests): {st['open_agent_prs']} agent pull requests "
-                  f"open (at most {MAX_OPEN})")
+            print(f"{FACTORY_REPO}: {st['open_agent_prs']} agent pull requests open (at most {MAX_OPEN})")
             for role in [r for r in a.roles.split(",") if r]:
                 if not plan and not read_status().get("open"):
                     break                               # closed meanwhile: nothing new starts
