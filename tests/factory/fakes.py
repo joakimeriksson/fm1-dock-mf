@@ -366,6 +366,8 @@ class World:
             if verb == "view":
                 return out(self.pr_json(repo, p))
             if verb == "edit":
+                if "--body" in a:
+                    p["body"] = opt("--body")
                 p["labels"] |= set(opts("--add-label"))
                 p["labels"] -= set(opts("--remove-label"))
                 return ""

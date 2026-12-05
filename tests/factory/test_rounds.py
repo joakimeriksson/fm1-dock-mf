@@ -154,6 +154,8 @@ class Stacked(Base):
         on_pr = [c["body"] for c in pr["comments"] if "## Round 2" in c["body"]]
         self.assertEqual(len(on_pr), 1)
         self.assertIn("| Budget | $45.00", on_pr[0])
+        self.assertTrue(pr["body"].startswith("*Round 2 of"))           # the description is round 2's now
+        self.assertIn("round 2", pr["body"])
         self.assertEqual(len(self.comments("Round 2 is on")), 1)
         self.assertIn("agent-building", self.w.dock_issue(7)["labels"])
         self.assertEqual(factory.job_for_pr(F, pr["number"]).id, "build-7-r2")
