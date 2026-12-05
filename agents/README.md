@@ -34,5 +34,15 @@ tools/factory.py tick                           # one round for real
 tools/factory.py ledger                         # what the runs cost
 ```
 
-Every ten minutes: `agents/se.fm1.factory.plist` (launchd; edit its paths, then load it). A tick takes a lock, so a
-long builder run is never started twice. To stop the factory: unload the plist, or remove `agent-ready` from issues.
+Open and close the factory:
+
+```sh
+tools/factory.py open      # writes and loads the launchd job: a tick now, then every 10 minutes
+tools/factory.py status    # open or closed, the last tick, the agent working now, runs today
+tools/factory.py close     # unloads it: no more ticks (a run under way finishes)
+```
+
+The pinned issue **Factory status** on fm1-dock-mf says the same for everyone: open or closed, the last tick, what
+an agent is working on. Every tick and every agent run rewrites it, and a macOS notification marks each agent's start
+and end. A Mac that sleeps stops ticking without closing: the issue's last tick says when it was last seen. A tick
+takes a lock, so a long builder run is never started twice. To stop one request only, remove `agent-ready` from it.

@@ -16,9 +16,16 @@ reads module pull requests on both.
   tools/factory.py run builder 0 --spec F --dry-run    the builder on a local spec, never pushed (a trial)
   tools/factory.py labels                    create the factory's labels on both repositories
   tools/factory.py ledger                    the runs so far, and what they cost
+  tools/factory.py open                      open the factory: a tick every TICK_S (launchd), status issue says so
+  tools/factory.py close                     close it: no more ticks (a run under way finishes)
+  tools/factory.py status                    open or closed, the last tick, the agent working now
   --base BRANCH   what the builder's worktree starts from (default main)
   --dry-run       run the agent, then print what would be posted or pushed instead of doing it
   --roles R,...   the roles a tick runs (default triage,reviewer,fixer,builder)
+
+Whether the factory is open, and what it is doing, is the pinned issue "Factory status" on the factory's
+repository (label factory-status): every tick and every agent run updates it, and a macOS notification marks an
+agent's start and end. A Mac asleep stops ticking without closing: the issue says when the factory was last seen.
 
 State is on GitHub (labels, marked comments): any Mac with this script and `gh` signed in can pick work up. Local
 state is ~/.fm1-factory: a clone of each repository (repos/), one worktree per job (wt/), the ledger (ledger.jsonl),
@@ -48,6 +55,10 @@ MAX_OPEN = 2
 FIX_TRIES = 2
 BUDGET_USD = {"triage": 2.0, "reviewer": 3.0, "builder": 25.0, "fixer": 8.0}
 MODEL = os.environ.get("FACTORY_MODEL", "")             # empty: Claude Code's default
+TICK_S = 600                                            # launchd's interval
+JOB = "se.fm1.factory"
+PLIST = Path.home() / "Library" / "LaunchAgents" / f"{JOB}.plist"
+STATUS_MARK = "<!-- factory:status -->"
 SPEC_MARK = "<!-- factory:spec -->"
 REVIEW_MARK = "<!-- factory:review sha={} -->"
 LABELS = {                                              # (repositories: d fm1-dock's issues, f the factory's PRs)
@@ -58,6 +69,7 @@ LABELS = {                                              # (repositories: d fm1-d
     "fix-1": ("f9d0c4", "the fixer agent ran once", "f"),
     "fix-2": ("f9d0c4", "the fixer agent ran twice", "f"),
     "needs-human": ("b60205", "the agents stopped: the maintainer decides", "df"),
+    "factory-status": ("5319e7", "the factory's status issue: open or closed, and what it is doing", "f"),
 }
 
 READ = ["Read", "Grep", "Glob"]
@@ -197,7 +209,13 @@ def agent(role, data, cwd, item, dock):
         cmd += ["--model", MODEL]
     env = dict(os.environ, FM1_FACTORY_ROLE=role, FM1_DOCK=str(dock))
     print(f"  {role}: claude in {cwd} (budget ${BUDGET_USD[role]:.0f})")
-    r = subprocess.run(cmd, input=prompt, cwd=cwd, capture_output=True, text=True, env=env)
+    doing = f"{role} on {item}"
+    notify(f"{role} started", item)
+    set_status(working=doing)
+    try:
+        r = subprocess.run(cmd, input=prompt, cwd=cwd, capture_output=True, text=True, env=env)
+    finally:
+        set_status(working=None)
     try:
         out = json.loads(r.stdout)
     except json.JSONDecodeError:
@@ -207,6 +225,8 @@ def agent(role, data, cwd, item, dock):
     log = HOME / "logs"
     log.mkdir(parents=True, exist_ok=True)
     (log / f"{datetime.datetime.now():%Y%m%d-%H%M%S}-{role}-{item}.json").write_text(r.stdout or r.stderr)
+    notify(f"{role} finished" + (" (error)" if entry["error"] else ""), f"{item}: ${entry['cost_usd'] or 0:.2f}, "
+           f"{entry['turns'] or 0} turns")
     return (out.get("result") or "").strip(), entry
 
 
@@ -219,6 +239,162 @@ def verify(wt, d, dock):
     r = subprocess.run([sys.executable, "tools/check_module.py", d], cwd=wt, capture_output=True, text=True,
                        env=dict(os.environ, FM1_DOCK=str(dock)))
     return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+
+# ---- open, closed, working: the status issue, the launchd job, notifications
+
+def now():
+    return datetime.datetime.now().astimezone()
+
+
+def notify(title, text):
+    """a macOS notification (nothing elsewhere, nothing if it fails)"""
+    if sys.platform == "darwin" and not os.environ.get("FACTORY_QUIET"):
+        q = lambda x: x.replace("\\", "").replace('"', "'")
+        subprocess.run(["osascript", "-e", f'display notification "{q(text)}" with title "fm1 factory" '
+                        f'subtitle "{q(title)}"'], capture_output=True)
+
+
+def is_open():
+    """the launchd job is loaded: ticks run"""
+    return subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{JOB}"], capture_output=True).returncode == 0
+
+
+def local_state(**change):
+    """~/.fm1-factory/status.json: what the status issue last said (so a run can update one field)"""
+    f = HOME / "status.json"
+    st = json.loads(f.read_text()) if f.exists() else {}
+    if change:
+        st.update(change)
+        HOME.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(st, indent=2) + "\n")
+    return st
+
+
+def today_runs():
+    f = HOME / "ledger.jsonl"
+    day = now().date().isoformat()
+    rows = [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+    rows = [r for r in rows if r["at"].startswith(day)]
+    return len(rows), sum(r.get("cost_usd") or 0 for r in rows)
+
+
+def status_body(st):
+    opened = st.get("open")
+    head = "## \U0001F7E2 Open" if opened else "## \U0001F534 Closed"
+    n, usd = today_runs()
+    ts = lambda k: st.get(k) or "–"
+    rows = [("Working on", st.get("working") or "nothing (idle)" if opened or st.get("working") else "–"),
+            ("Last tick", ts("last_tick")), ("Open since" if opened else "Closed since", ts("since")),
+            ("Agent pull requests open", f"{st.get('open_prs', '–')} of {MAX_OPEN}"),
+            ("Runs today", f"{n}, ${usd:.2f}")]
+    return (f"{STATUS_MARK}\n{head}\n\n| | |\n| --- | --- |\n" + "\n".join(f"| {a} | {b} |" for a, b in rows) +
+            f"\n\n" + (f"Open: a maintainer's Mac runs a tick every {TICK_S // 60} minutes: triage drafts specs for "
+                        f"`module-request` issues on {DOCK_REPO}, the builder starts on `agent-ready` ones, the fixer "
+                        f"and the reviewer follow the pull requests. **If the last tick is more than "
+                        f"{3 * TICK_S // 60} minutes old, the Mac is asleep or offline: the factory is closed in "
+                        f"fact**, and requests wait.\n" if opened else
+                        "Closed: no agent picks anything up. Requests (fm1-dock issues labelled `module-request`) "
+                        "wait until it opens.\n") +
+            "\n*Kept by `tools/factory.py` (open, close, every tick, every agent run); do not edit: it is rewritten.*")
+
+
+def status_issue(create=False):
+    """the status issue's number: remembered in status.json (GitHub's issue list lags behind a new issue, and a second
+    one must never be made), else found by its label, else (create) made and pinned"""
+    n = local_state().get("issue")
+    if n and (ghj("issue", "view", str(n), "-R", FACTORY_REPO, "--json", "state") or {}).get("state") == "OPEN":
+        return n
+    items = ghj("issue", "list", "-R", FACTORY_REPO, "--state", "open", "--label", "factory-status", "-L", "5",
+                "--json", "number") or []
+    if items:
+        n = items[0]["number"]
+    elif not create:
+        return None
+    else:
+        url = gh("issue", "create", "-R", FACTORY_REPO, "--title", "Factory status", "--label", "factory-status",
+                 "--body", f"{STATUS_MARK}\n(being set up)").strip()
+        n = int(url.rsplit("/", 1)[1])
+        gh("issue", "pin", str(n), "-R", FACTORY_REPO, check=False)
+    local_state(issue=n)
+    return n
+
+
+def set_status(**change):
+    """update the status issue with change (open, working, last_tick, open_prs, since); never fails a run"""
+    if os.environ.get("FACTORY_DRY_STATUS"):
+        return
+    st = local_state(**change)
+    try:
+        n = status_issue(create=True)
+        gh("issue", "edit", str(n), "-R", FACTORY_REPO, "--body", status_body(st))
+    except SystemExit as e:
+        print(f"  (status issue not updated: {e})")
+
+
+def plist():
+    """the launchd job: a tick every TICK_S, with this shell's PATH for gh, claude, docker and python3"""
+    tools = [shutil.which(t) for t in ("gh", "claude", "docker", "python3")]
+    missing = [t for t, w in zip(("gh", "claude", "docker", "python3"), tools) if not w]
+    if missing:
+        raise SystemExit(f"factory: not on PATH: {', '.join(missing)}")
+    path = ":".join(dict.fromkeys([*(str(Path(w).parent) for w in tools), "/usr/bin", "/bin", "/usr/sbin", "/sbin"]))
+    env = {"PATH": path, **{k: os.environ[k] for k in ("JIELI_TOOLCHAIN", "FM1_LIVE", "FACTORY_MODEL")
+                            if os.environ.get(k)}}
+    x = lambda v: v.replace("&", "&amp;").replace("<", "&lt;")
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- written by tools/factory.py open; removed by tools/factory.py close -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{JOB}</string>
+  <key>ProgramArguments</key>
+  <array><string>{x(tools[3])}</string><string>{x(str(FACTORY / "tools" / "factory.py"))}</string><string>tick</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+{chr(10).join(f"    <key>{k}</key><string>{x(v)}</string>" for k, v in env.items())}
+  </dict>
+  <key>StartInterval</key><integer>{TICK_S}</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>{x(str(HOME / "logs" / "tick.log"))}</string>
+  <key>StandardErrorPath</key><string>{x(str(HOME / "logs" / "tick.log"))}</string>
+</dict>
+</plist>
+"""
+
+
+def do_open():
+    (HOME / "logs").mkdir(parents=True, exist_ok=True)
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    if is_open():
+        sh("launchctl", "bootout", f"gui/{os.getuid()}/{JOB}", check=False)
+    PLIST.write_text(plist())
+    sh("launchctl", "bootstrap", f"gui/{os.getuid()}", PLIST)
+    set_status(open=True, since=f"{now():%Y-%m-%d %H:%M %Z}")
+    notify("open", f"a tick every {TICK_S // 60} minutes")
+    print(f"factory open: {PLIST} loaded, a tick every {TICK_S // 60} minutes (the first now); "
+          f"log {HOME / 'logs' / 'tick.log'}")
+
+
+def do_close():
+    if is_open():
+        sh("launchctl", "bootout", f"gui/{os.getuid()}/{JOB}", check=False)
+    PLIST.unlink(missing_ok=True)
+    busy = local_state().get("working")
+    set_status(open=False, since=f"{now():%Y-%m-%d %H:%M %Z}")
+    notify("closed", "no more ticks" + (f"; {busy} finishes" if busy else ""))
+    print("factory closed: no more ticks" + (f" ({busy} is still running and finishes)" if busy else ""))
+
+
+def do_status():
+    st = local_state()
+    print(f"factory {'OPEN' if is_open() else 'CLOSED'} (launchd job {JOB} {'loaded' if is_open() else 'not loaded'})")
+    for k in ("working", "last_tick", "since", "open_prs"):
+        print(f"  {k}: {st.get(k) or '–'}")
+    n, usd = today_runs()
+    print(f"  runs today: {n}, ${usd:.2f}")
+    if "open" in st and st["open"] != is_open():
+        print("  (the status issue says otherwise: run open or close again to set it)")
 
 
 # ---- the roles: each finds its work (find) and does one item (do)
@@ -409,7 +585,7 @@ def name_of(item):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=("plan", "tick", "run", "labels", "ledger"))
+    ap.add_argument("cmd", choices=("plan", "tick", "run", "labels", "ledger", "open", "close", "status"))
     ap.add_argument("role", nargs="?", choices=tuple(ROLES))
     ap.add_argument("n", nargs="?", type=int)
     ap.add_argument("--base", default="main")
@@ -423,6 +599,9 @@ def main():
             for repo in [r for k, r in (("d", DOCK_REPO), ("f", FACTORY_REPO)) if k in where]:
                 gh("label", "create", name, "-R", repo, "--color", color, "--description", desc, "--force")
                 print(f"label {name} on {repo}")
+        return
+    if a.cmd in ("open", "close", "status"):
+        {"open": do_open, "close": do_close, "status": do_status}[a.cmd]()
         return
     if a.cmd == "ledger":
         f = HOME / "ledger.jsonl"
@@ -439,6 +618,8 @@ def main():
     except BlockingIOError:
         print("factory: another tick is running")
         return
+    if a.dry_run:
+        os.environ["FACTORY_DRY_STATUS"] = "1"              # a dry run leaves the status issue alone
     if a.cmd == "run":
         if not a.role or a.n is None:
             raise SystemExit("factory: run ROLE N")
@@ -454,6 +635,8 @@ def main():
         print(f"{role}: {', '.join(name_of(x) for x in todo) if todo else 'nothing to do'}")
         if a.cmd == "tick" and todo:
             do(todo[0], a)
+    if a.cmd == "tick":
+        set_status(open=is_open(), last_tick=f"{now():%Y-%m-%d %H:%M %Z}", open_prs=len(agent_prs()), working=None)
 
 
 if __name__ == "__main__":
