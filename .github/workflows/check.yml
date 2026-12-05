@@ -2,7 +2,8 @@
 # The module factory's check: every module a pull request touches goes through tools/check_module.py: built and
 # sized with fm1-dock's tools; a synth run on this runner under ASan and UBSan on the standard behaviour script
 # (sdk/host/hb_host_sim.c, the runner's gcc); then packed alone into fm1-dock's host, booted in fm1-emu's fm1-live
-# (headless), picked and played. The deliberately broken modules (tests/broken) must fail, each for its own reason.
+# (headless), picked and played. The deliberately broken modules (tests/broken) must fail, each for its own reason,
+# and their control must pass; the check's measurements are tested on synthetic tones (tests/check).
 # The reports, the audio and the screens are the run's artifact; the summary is on the run's page.
 #
 # Two callers:
@@ -27,6 +28,7 @@ on:
       - sdk/**
       - config/**
       - tests/broken/**
+      - tests/check/**
       - .github/workflows/check.yml
   workflow_dispatch:
     inputs:
@@ -156,7 +158,11 @@ jobs:
           # shellcheck disable=SC2086
           python3 tools/check_module.py $DOCK_MODE --markdown "$GITHUB_STEP_SUMMARY" $NAMES
 
-      - name: The broken modules fail, each for its own reason
+      - name: The check's measurements, on synthetic tones
+        working-directory: mf
+        run: python3 -m unittest discover -s tests/check -v
+
+      - name: The broken modules fail, each for its own reason; the control passes
         working-directory: mf
         run: python3 tests/broken/expect.py
 

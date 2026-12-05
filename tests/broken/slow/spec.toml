@@ -1,0 +1,3 @@
+# a test fixture of the check itself (tests/broken/expect.py), not a dispatcher-written spec
+[budgets]
+cpu_worst_pct = 10

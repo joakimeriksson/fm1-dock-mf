@@ -1,0 +1,20 @@
+# a test fixture of the check itself (tests/broken/expect.py), not a dispatcher-written spec
+[budgets]
+cpu_worst_pct = 10
+ram_kib = 16
+flash_kib = 16
+
+[[accept]]
+kind = "pitch"
+what = "tuning, A4"
+note = 69
+hz = 440.0
+cents = 3
+
+[[accept]]
+kind = "level"
+what = "level at velocity 100"
+note = 60
+velocity = 100
+peak_dbfs = -15.0
+db = 3
