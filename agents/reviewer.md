@@ -38,4 +38,5 @@ Only the review's text, in Markdown:
     1. `path:line` <severity: must fix | should fix | question> <the finding, and why>
     ...
 
-If there is nothing to find, say "No findings." and what you checked.
+If there is nothing to find, say "No findings." and what you checked. A factory module has `modules/<dir>/PLAN.md`,
+the plan it was built to: where the module departs from it without saying why, that is a finding.

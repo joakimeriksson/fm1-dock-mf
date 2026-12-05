@@ -88,6 +88,8 @@ them.
   not `-I` paths in `cflags`, which are fm1-dock's), `kind`; fm1-dock's `tools/hbmod.py` docstring has every key.
 - **`spec.toml`:** the spec the maintainer approved, beside the module, with its SHA-256 in its header. The
   dispatcher writes it; nobody edits it in a module's pull request (a new spec is approved again on its request).
+- **`PLAN.md`:** a factory module's plan, by the planner agent from the approved spec, beside it. The dispatcher
+  writes it too, and nobody edits it; where a module departs from its plan, its pull request says why.
 - **Licence:** every source file starts with `SPDX-License-Identifier: GPL-3.0-only`, or the licence of the code it
   ports if that one allows it (say so in the file, with the source and its commit).
 

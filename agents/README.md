@@ -1,6 +1,6 @@
 # The module factory's agents: the operating manual
 
-Four roles, each a headless Claude Code run (`claude -p`) started by `tools/factory.py` (the dispatcher) on a
+Five roles, each a headless Claude Code run (`claude -p`) started by `tools/factory.py` (the dispatcher) on a
 maintainer's Mac. A role's prompt is its file here; `CLAUDE.md` at the root holds the rules every role works under.
 Everything happens here, in fm1-dock-mf: requests are its issues, and modules are built on `agent/<module>` branches
 with draft pull requests here. fm1-dock uses what is built; the factory only reads its tree, to build against. Every agent run costs money, so every one needs an operator's authorization (below). Two
@@ -10,7 +10,8 @@ and playing it on an FM-1, before the merge.
 | Role | Starts when (and only if authorized) | Gets | Gives back |
 | --- | --- | --- | --- |
 | [triage](triage.md) | an operator labelled an issue here `module-request`, and it has no spec | the issue, and comments up to the label (later ones: operators' only) | a draft spec, which the dispatcher posts |
-| [builder](builder.md) | an operator added `agent-ready` after the operator's spec comment was last edited | the approved spec | files in `modules/<dir>/`, and the PR's account |
+| [planner](planner.md) | as the builder, just before it: once per approved spec | the approved spec; reads the rules, the contract and the base module | a plan, which the dispatcher commits as `modules/<dir>/PLAN.md` and posts on the request |
+| [builder](builder.md) | an operator added `agent-ready` after the operator's spec comment was last edited | the approved spec, the plan, and a failed earlier attempt's notes | files in `modules/<dir>/`, and the PR's account |
 | [fixer](fixer.md) | the check is red on a factory job's PR, at a commit the factory pushed (twice per PR at most) | the failing lines, the spec, operators' comments | files in `modules/<dir>/`, and a comment |
 | [reviewer](reviewer.md) | the check is green on a factory job's PR at the factory's commit, or an operator authorized that exact commit | that commit's tree, diff and spec | a review, which the dispatcher posts |
 
@@ -122,6 +123,11 @@ Enforced by the dispatcher, not only asked for in the prompts:
   issue comment are repaired if a crash lost them); a closed PR, or a branch not built from this spec for this
   request (or not pushed by this dispatcher), means `needs-human`; a branch this dispatcher pushed from this spec
   without a PR gets its PR, without a rebuild.
+- **A plan, then attempts.** The planner runs once per approved spec (twice if its first run fails, then
+  `needs-human`), under the build's approval and its budget: a plan costs what it costs out of the request's
+  `job_budget_usd`. The plan is kept in the job, so a crash after it does not pay for it again; a new spec gets a
+  new plan. It needs no approval of its own: to stop a build after reading the plan, add `needs-human`. A builder
+  attempt that fails leaves its `build/progress.md` and how it ended for the next attempt (two per spec).
 - **Local state** (`~/.fm1-factory/jobs/`) keeps a built and verified commit, so a failure while pushing resumes at
   the push. `tools/factory.py jobs` lists them.
 - **No force-push.** A new branch is pushed plainly (refused if it exists); the fixer's commit is a fast-forward of
@@ -156,7 +162,7 @@ heartbeat from a running agent, for 30 minutes: the Mac is asleep or offline). A
 that raised, the day's ceiling) is shown beside it. `status.json` is written atomically under a lock; posting the
 issue may fail without stopping any work (the error is kept in `status.json`).
 
-**Limits.** Each run: a time limit (`TIMEOUT_S`: triage 15 min, reviewer 20, fixer 45, builder 90; the agent is
+**Limits.** Each run: a time limit (`TIMEOUT_S`: triage 15 min, planner 15, reviewer 20, fixer 45, builder 90; the agent is
 killed with its whole process group) and a cost cap (`BUDGET_USD`). Each day: `FACTORY_DAILY_USD` (default $40). A
 run starts only if its cap still fits under what was spent or reserved today (a run that started without reporting
 its cost counts at its cap). A run that hits its cap, its time limit or the ceiling is shown as such in the status

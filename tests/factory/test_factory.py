@@ -42,7 +42,7 @@ class Builder(Base):
         self.assertEqual(len(prs), 1)
         self.assertEqual(prs[0]["head"], "agent/tiny")
         files = self.w.files_of(F, "agent/tiny")
-        self.assertEqual(sorted(files), ["modules/tiny/module.cfg", "modules/tiny/spec.toml", "modules/tiny/tiny.c"])
+        self.assertEqual(sorted(files), ["modules/tiny/PLAN.md", "modules/tiny/module.cfg", "modules/tiny/spec.toml", "modules/tiny/tiny.c"])
         spec = self.w.show(F, "agent/tiny", "modules/tiny/spec.toml")
         self.assertIn(factory.sha(fakes.SPEC_TOML), spec)            # the approved spec, bound by its hash
         msg = fakes.run("git", "-C", self.w.bare[F], "log", "-1", "--format=%B", "agent/tiny")
@@ -54,7 +54,7 @@ class Builder(Base):
                              for c in self.w.dock_issue(7)["comments"]), 1)
         self.build()                                                  # again: reconciled, nothing new
         self.assertEqual(len(self.prs()), 1)
-        self.assertEqual(len(self.w.agent_calls), 1)
+        self.assertEqual([c["role"] for c in self.w.agent_calls], ["planner", "builder"])
 
     def test_agent_sandbox_has_no_git_and_no_tokens(self):
         os.environ["GH_TOKEN"] = "ghp_" + "x" * 36
@@ -94,7 +94,7 @@ class Builder(Base):
         self.assertEqual(self.prs(), [])
         self.build()                                                  # restart: the PR, from the branch as it is
         self.assertEqual(len(self.prs()), 1)
-        self.assertEqual(len(self.w.agent_calls), 1)                  # no rebuild
+        self.assertEqual([c["role"] for c in self.w.agent_calls], ["planner", "builder"])                  # no rebuild
 
     def test_crash_after_pr_before_label(self):
         self.w.request()
@@ -107,7 +107,7 @@ class Builder(Base):
         self.assertIn("agent-building", self.w.dock_issue(7)["labels"])
         n = self.prs()[0]["number"]
         self.assertEqual(sum(factory.BUILT_MARK.format(n) in c["body"] for c in self.w.dock_issue(7)["comments"]), 1)
-        self.assertEqual(len(self.w.agent_calls), 1)
+        self.assertEqual([c["role"] for c in self.w.agent_calls], ["planner", "builder"])
 
     def test_crash_before_push_resumes_without_rebuild(self):
         self.w.request()
@@ -119,7 +119,7 @@ class Builder(Base):
         self.assertEqual(factory.Job("build-7").get("phase"), "verified")
         self.build()
         self.assertEqual(len(self.prs()), 1)
-        self.assertEqual(len(self.w.agent_calls), 1)
+        self.assertEqual([c["role"] for c in self.w.agent_calls], ["planner", "builder"])
 
     def test_never_overwrites_a_foreign_branch(self):
         self.w.request()
@@ -143,7 +143,7 @@ class Builder(Base):
         self.prs()[0]["state"] = "CLOSED"
         self.w.dock_issue(7)["labels"].discard("agent-building")
         self.build()
-        self.assertEqual(len(self.w.agent_calls), 1)
+        self.assertEqual([c["role"] for c in self.w.agent_calls], ["planner", "builder"])
         self.assertIn("needs-human", self.w.dock_issue(7)["labels"])
 
     def test_approval_binds_to_the_spec(self):
@@ -163,9 +163,11 @@ class Builder(Base):
         self.w.agents["builder"] = lambda box, p: ({"result": "", "is_error": True, "subtype": "error_during"}, "ok")
         self.build()
         self.build()
-        self.assertEqual(len(self.w.agent_calls), factory.BUILD_TRIES)
+        builds = lambda: len([c for c in self.w.agent_calls if c["role"] == "builder"])
+        self.assertEqual(builds(), factory.BUILD_TRIES)
         self.build()
-        self.assertEqual(len(self.w.agent_calls), factory.BUILD_TRIES)
+        self.assertEqual(builds(), factory.BUILD_TRIES)
+        self.assertEqual(len([c for c in self.w.agent_calls if c["role"] == "planner"]), 1)    # planned once
         self.assertIn("needs-human", self.w.dock_issue(7)["labels"])
 
     def test_a_crashing_agent_counts(self):
@@ -213,6 +215,7 @@ class Boundaries(Base):
             target.mkdir()
             (target / "tiny.c").write_text("int x;\n")
             (box / "modules/tiny/spec.toml").rename(target / "spec.toml")
+            (box / "modules/tiny/PLAN.md").rename(target / "PLAN.md")
             (box / "modules/tiny").rmdir()
             (box / "modules/tiny").symlink_to(target)
             return {"result": "", "total_cost_usd": 1}, "ok"

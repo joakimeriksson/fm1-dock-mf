@@ -78,8 +78,11 @@ CHECK_WORKFLOW = {FACTORY_REPO: "check.yml"}
 MAX_OPEN = 2                                            # agent pull requests open at once
 FIX_TRIES = 2                                           # fixer runs per pull request
 BUILD_TRIES = 2                                         # builder runs per request (a spec)
-BUDGET_USD = {"triage": 2.0, "reviewer": 3.0, "builder": 25.0, "fixer": 8.0}
-TIMEOUT_S = {"triage": 900, "reviewer": 1200, "builder": 5400, "fixer": 2700}
+PLAN_TRIES = 2                                          # planner runs per spec
+MAX_PLAN = 40_000                                       # characters of a plan kept (PLAN.md)
+MAX_NOTES = 6_000                                       # characters of an attempt's progress notes carried forward
+BUDGET_USD = {"triage": 2.0, "planner": 3.0, "reviewer": 3.0, "builder": 25.0, "fixer": 8.0}
+TIMEOUT_S = {"triage": 900, "planner": 900, "reviewer": 1200, "builder": 5400, "fixer": 2700}
 VERIFY_TIMEOUT_S = 2700
 DAILY_USD = float(os.environ.get("FACTORY_DAILY_USD", "40"))
 TICK_S = 600
@@ -88,6 +91,7 @@ MODEL = os.environ.get("FACTORY_MODEL", "")
 JOB = os.environ.get("FACTORY_JOB", "se.fm1.factory")
 STATUS_MARK = "<!-- factory:status -->"
 SPEC_MARK = "<!-- factory:spec -->"
+PLAN_MARK = "<!-- factory:plan spec={} -->"
 REVIEW_MARK = "<!-- factory:review sha={} -->"
 BUILT_MARK = "<!-- factory:built pr={} -->"
 FIX_MARK = "<!-- factory:fix sha={} -->"
@@ -538,7 +542,7 @@ def manifest(root):
 def inspect(sandbox, before, d, spec_toml=None):
     """the rules for what an agent leaves: [violation, ...]. Outside modules/<d>/ nothing may change (build/ and
     .DS_Store are ignored, never imported); inside, only regular, small, text files with plain names, no credential,
-    and spec.toml exactly as approved"""
+    and spec.toml (and PLAN.md, if the tree had one) exactly as the dispatcher wrote them"""
     after = manifest(sandbox)
     mod = f"modules/{d}"
     bad = []
@@ -584,6 +588,9 @@ def inspect(sandbox, before, d, spec_toml=None):
                 bad.append(f"{path}: contains something shaped like a credential")
     if total > MAX_MODULE:
         bad.append(f"{mod}: {total} bytes in all (over {MAX_MODULE})")
+    plan = f"{mod}/PLAN.md"
+    if plan in before and before.get(plan) != after.get(plan):
+        bad.append(f"{plan}: not the plan as the planner wrote it (the dispatcher writes it; an agent may not change it)")
     if spec_toml is not None:
         f = root / "spec.toml"
         if not f.is_file() or f.is_symlink() or f.read_text(errors="replace") != spec_toml:
@@ -1202,6 +1209,51 @@ def operator_here():
     return pol, acting(pol)
 
 
+def make_plan(n, ap, a, job, recheck):
+    """the planner's plan for this spec: run once (twice at most), kept in the job, posted on the request. None when
+    it cannot run now (the day's ceiling) or its run failed (the next tick tries again)"""
+    if job.get("plan") and job.get("plan_spec") == ap["sha"]:
+        return job.get("plan")
+    tries = job.get("plan_tries", 0) if job.get("plan_spec") in (None, ap["sha"]) else 0
+    if tries >= PLAN_TRIES:
+        raise Stop(f"the planner ran {PLAN_TRIES} times for this spec without a plan")
+    ok, why = budget_left("planner")
+    if not ok:
+        update_status(problem=why)
+        print(f"  planner #{n}: {why}")
+        return None
+    d = ap["dir"]
+    job.set(spec=ap["sha"], dir=d, plan_spec=ap["sha"], plan_tries=tries + 1, phase="planning", request=n,
+            branch=f"agent/{d}", repo=FACTORY_REPO)
+    box = HOME / "sandbox" / f"plan-{d}"
+    export(clone(FACTORY_REPO), f"origin/{a.base}", box)
+    text, entry = agent("planner", fence("spec", ap["toml"]) + f"\nRequest: #{n}\nDirectory: modules/{d}/ (not there "
+                        "yet: the builder makes it)\n", box, f"issue-{n}", dock_tree(), recheck)
+    if entry["outcome"] == "held":
+        job.set(phase="held")
+        raise Stop(entry["why"])
+    if entry["outcome"] != "ok" or not text.startswith("# Plan"):
+        job.set(phase="plan failed", why=entry["outcome"] if entry["outcome"] != "ok" else "no plan came back")
+        print(f"  planner #{n}: no plan ({job.get('why')}; run {tries + 1} of {PLAN_TRIES})")
+        return None
+    if len(text) > MAX_PLAN:
+        text = text[:MAX_PLAN] + f"\n\n[cut at {MAX_PLAN} characters]"
+    job.set(plan=text, phase="planned")
+    if not a.spec:
+        say(FACTORY_REPO, "issue", n, f"{text}\n\n---\n*The planner agent's plan for the approved spec "
+            f"(`{ap['sha'][:16]}`); the builder follows it, from `modules/{d}/PLAN.md`. It needs no approval: the spec "
+            "is the decision. To stop the build, add `needs-human`.*", a, mark=PLAN_MARK.format(ap["sha"][:16]))
+    return text
+
+
+def attempt_notes(box, k, entry):
+    """what attempt k leaves for the next one: how it ended, and its build/progress.md (capped, cleaned)"""
+    f = box / "build" / "progress.md"
+    notes = f.read_text(errors="replace")[-MAX_NOTES:] if f.is_file() and not f.is_symlink() else \
+        "(it left no build/progress.md)"
+    return f"Attempt {k} ended: {entry['outcome']}.\n\n" + SECRET.sub("[held back]", notes)
+
+
 def do_builder(n, a):
     if a.spec:                                          # a local trial: never published
         if not a.dry_run:
@@ -1238,6 +1290,9 @@ def do_builder(n, a):
         if not resumable:
             if job.get("attempts", 0) >= BUILD_TRIES:
                 raise Stop(f"the builder ran {BUILD_TRIES} times for this spec without a result")
+            plan = make_plan(n, ap, a, job, recheck)
+            if plan is None:
+                return
             ok, why = budget_left("builder")
             if not ok:
                 update_status(problem=why)
@@ -1252,17 +1307,22 @@ def do_builder(n, a):
             spec_text = spec_file(ap["toml"], ap["origin"])
             (wt / "modules" / d).mkdir(parents=True)
             (wt / "modules" / d / "spec.toml").write_text(spec_text)
-            git("add", f"modules/{d}/spec.toml", cwd=wt)
+            (wt / "modules" / d / "PLAN.md").write_text(plan.rstrip() + "\n")
+            git("add", f"modules/{d}/spec.toml", f"modules/{d}/PLAN.md", cwd=wt)
             trail = {"Factory-Request": f"{FACTORY_REPO}#{n}", "Factory-Spec": ap["sha"], "Factory-Role": "builder",
                      "Factory-Attempt": str(job.get("attempts"))}
-            spec_sha = commit(wt, f"{d}: the approved spec", "", trail)
+            spec_sha = commit(wt, f"{d}: the approved spec and its plan", "", trail)
             dock = dock_tree()
             box = HOME / "sandbox" / f"build-{d}"
             before = export(wt, spec_sha, box)
             job.set(trusted=trusted_head())
-            text, entry = agent("builder", fence("spec", ap["toml"]) + f"\nRequest: {FACTORY_REPO}#{n}\nDirectory: "
-                                f"modules/{d}/ (spec.toml is there, as approved: do not change it)\n", box,
+            earlier = job.get("notes")
+            text, entry = agent("builder", fence("spec", ap["toml"]) + fence("plan", plan) +
+                                (fence("previous attempt", earlier) if earlier else "") +
+                                f"\nRequest: {FACTORY_REPO}#{n}\nDirectory: modules/{d}/ (spec.toml and PLAN.md are "
+                                "there, as the dispatcher wrote them: do not change either)\n", box,
                                 f"issue-{n}", dock, recheck, module=d)
+            job.set(notes=attempt_notes(box, job.get("attempts"), entry))
             if entry["outcome"] == "held":
                 job.set(phase="held")
                 raise Stop(entry["why"])
