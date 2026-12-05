@@ -1,28 +1,33 @@
-# The spec the maintainer approved: joakimeriksson/fm1-dock-mf#8, comment 7441589491 (edited 2026-12-05T16:50:26Z), agent-ready by joakimeriksson 2026-12-05T16:52:12Z
-# sha256 of the TOML below: dff008e9d71899b98a6a9c30e9175182c8625db523388b872652f45912c8af8b
+# The spec the maintainer approved: joakimeriksson/fm1-dock-mf#8 round 2, comment 7446960265 (edited 2026-12-05T22:39:48Z), agent-ready by joakimeriksson 2026-12-05T22:58:09Z
+# sha256 of the TOML below: f3a394fd06686e52be1d128e866130bc236187d3debccf66d84ea699376a956f
 [module]
 name = "ACID1"
 dir = "acid1"
 kind = "module"
-base = "$FM1_DOCK/modules/atek303"   # the voice only (atek303/dsp/atek_voice.c + fastmath.h); wrapper pattern from $FM1_DOCK/modules/eminent
+base = "modules/acid1"     # this module as round 1 left it; MIDI realtime (HB_F_MIDI_RT) as in $FM1_DOCK/modules/atek303/atek303_module.c
 
 [reference]
-what = "Roland TB-303 Bass Line (1981): one VCO (saw, or square shaped from it), a 4-pole diode-ladder low-pass with resonance, a decay envelope on the cutoff, accent and slide"
-source = "ATEK303 voice as carried in fm1-dock modules/atek303 (animatek/FM1-Animatek 564b7a0), which ports Open303 by Robin Schmidt (rosic, www.rs-met.com)"
-licence = "ATEK303 voice: GPL-3.0-or-later; Open303 parts: MIT (LICENSE-open303.txt). Both allow a GPL-3.0 module"
+what = "Roland TB-303 Bass Line (1981): one VCO (saw, or square shaped from it), a 4-pole diode-ladder low-pass, decay envelope, accent and slide; a 16-step sequencer with per-step pitch, accent, slide, octave up/down and rest/tie, written by step entry, and clocked by its own tempo or DIN sync"
+source = "voice: ATEK303 as carried in fm1-dock modules/atek303 (animatek/FM1-Animatek 564b7a0), which ports Open303 by Robin Schmidt; sequencer: TB-303 Owner's Manual (Roland, 1981), behaviour only, no code"
+licence = "ATEK303 voice: GPL-3.0-or-later; Open303 parts: MIT; fastmath.h: MPL-2.0. All allow a GPL-3.0 module. The sequencer is new code, GPL-3.0-only"
 
 [budgets]                  # enforced: worst block in fm1-emu, RAM and .dock size
-cpu_worst_pct = 35         # one voice; the 4x oversampling and the 6-biquad anti-alias filter are the cost (estimated)
-ram_kib = 16               # voice state is a few hundred bytes; no pattern, fx or canvas (estimated from atek_voice.h)
-flash_kib = 64             # voice + fastmath + wrapper, no fonts or splash image (estimated from atek303's sources)
+cpu_worst_pct = 35         # unchanged: the sequencer runs once per block, and its cost is negligible next to the voice
+ram_kib = 20               # was 16: 8 patterns x 16 steps (about 0.5 KiB), the edit state and the clock
+flash_kib = 80             # was 64: sequencer, step-entry UI and screen pages (estimated about 8-12 KiB more)
 polyphony = 1
 
-[design]                   # the operator's answers (comment below the spec, 5 Dec)
-engine = "start from atek303's voice (dsp/atek_voice.c, Open303); improving it, or building something similar, is welcome; the sound stays algorithmic"
-extras = "keep atek303's analog extras (drift, OTA/output saturation, DAC error) and have them on by default; CC 77 scales them, 0 switches them off for a clean, repeatable voice"
-accent = "on/off: velocity >= 100 is accented"
+[design]
+engine = "unchanged from round 1: atek303's voice (Open303), algorithmic only"
+extras = "unchanged: on by default, scaled by CC 77, 0 is clean"
+accent = "unchanged for MIDI: velocity >= 100 is accented; a sequencer step's accent flag plays as velocity 127, an unaccented step as 90"
+sequencer = "16 steps per pattern (pattern length 1-16, default 16); each step: note (C-C, 13 keys), octave down/up (-1/0/+1, as the 303's DOWN/UP), accent, slide, and time: note, tie or rest. Slide holds the gate into the next step and glides with the CC 5 time; a tie extends the previous note; a rest has no gate. Gate length about half a step for a plain note, as the 303's"
+transport = "play/stop from the panel and from MIDI Start/Continue/Stop (FA/FB/FC). Clock source: INT (own tempo, 60-200 BPM, default 125, in sixteenths) or EXT (MIDI clock F8, 24 ppqn = 6 clocks a step); falls back to INT tempo display only, and stops when no clock arrives for 1 s in EXT"
+editing = "a pattern-write mode like the 303's: pick the pattern, enter pitch with the keys step by step (with octave and accent/slide toggles), then the time pass (note/tie/rest) on a second pass; the screen shows the step number, its note and its flags. Live play from MIDI and the keys works when the sequencer is stopped. MIDI notes while it plays transpose the pattern (key relative to C2), an extra the operator invited"
+patterns = "8 patterns, saved in the module's own record when silent (magic-versioned, as round 1's settings), and loaded at init; a missing or corrupt record gives 8 empty patterns plus a demo pattern in slot 1"
+startup = "the sequencer is stopped at init: nothing sounds until played (the behaviour checks and the fresh-init [[accept]] rely on it)"
 
-[controls]                 # the MIDI CC map (approved)
+[controls]                 # unchanged; the sequencer's own controls are on the panel only
 tuning = 3
 slide_time = 5
 waveform = 70
@@ -39,62 +44,66 @@ what = "tuning, A3 with filter open, resonance and env mod at 0, saw, tuning kno
 note = 57
 hz = 220.0
 cents = 5
-cc = [[74, 127], [71, 0], [75, 0], [77, 0]]   # cutoff open, resonance and env mod 0, extras off (drift would move the pitch)
+cc = [[74, 127], [71, 0], [75, 0], [77, 0]]
 
 [[accept]]
 kind = "level"
-what = "level of an accented note (velocity 127) with default panel"
+what = "level of an accented note (velocity 127) with the default panel, from a fresh init (no saved record)"
 note = 45
 velocity = 127
 peak_dbfs = -6.0
 db = 4
 
 [[targets]]
-what = "accent threshold"
-value = "velocity >= 100 is accented"
+what = "accented level from a fresh init"
+value = "-6 dBFS peak (measured -14.9 dBFS in round 2's check): set OUT_GAIN once from the default panel the init gives, with no saved settings loaded; the behaviour run must not exceed 4x full scale"
+tolerance = "+-4 dB"
+source = "round 1 spec; the operator's comment"
+
+[[targets]]
+what = "internal-tempo step timing"
+value = "at 125 BPM a step every 120.0 ms; note onsets placed to the sample within a block, not to block boundaries"
+tolerance = "+-1 ms per step, no drift over 64 steps"
+source = "16ths at the tempo; one block is 5.8 ms, so block-quantised steps would wobble audibly"
+
+[[targets]]
+what = "MIDI clock follow"
+value = "6 F8 clocks a step; Start (FA) plays from step 1, Continue (FB) from where it stopped, Stop (FC) stops and drops the gate"
+tolerance = "a step starts within 1 block of its 6th clock"
+source = "MIDI 1.0 realtime messages, 24 ppqn; TB-303 DIN sync (24 ppqn)"
+
+[[targets]]
+what = "slide and tie in the sequencer"
+value = "slide step: no new attack, pitch glides to the next step's note with the CC 5 time; tie: one continuous note; rest: silence for the step"
+tolerance = "-"
+source = "TB-303 Owner's Manual"
+
+[[targets]]
+what = "stop leaves nothing sounding"
+value = "after Stop (panel or FC) the output is quiet (-60 dBFS) within 4 s, as the behaviour check's stuck-note rule"
+tolerance = "-"
+source = "the factory's behaviour check"
+
+[[targets]]
+what = "patterns survive a power cycle"
+value = "8 patterns written, release(), init(): the same 8 patterns play"
 tolerance = "exact"
-source = "the operator's choice (the 303 accent is on/off per step)"
+source = "the operator's request"
 
-[[targets]]
-what = "accented vs normal note, same pitch and panel"
-value = "louder by >= 3 dB, and the filter sweep is brighter"
-tolerance = "-"
-source = "Open303 (accent adds to the amplitude and cutoff envelopes)"
-
-[[targets]]
-what = "filter-envelope decay, normal notes (decay knob min to max)"
-value = "200 ms to 2000 ms"
-tolerance = "+-20 %"
-source = "Open303 normalDecay range"
-
-[[targets]]
-what = "filter-envelope decay, accented notes"
-value = "fixed 200 ms, regardless of the decay knob"
-tolerance = "+-20 %"
-source = "Open303 accentDecay"
-
-[[targets]]
-what = "slide: legato note glides, no envelope retrigger"
-value = "pitch reaches within 10 cents of the target in about 3 time constants (60-120 ms tau)"
-tolerance = "+-30 %"
-source = "Open303 slideTime 60 ms; ATEK303 SLIDE_TAU_MS 120"
-
-[[targets]]
-what = "resonance at max"
-value = "a clear resonant peak, no self-oscillation that holds after note off"
-tolerance = "-"
-source = "TB-303 behaviour; Open303 filter"
-
-[[targets]]
-what = "tuning knob range"
-value = "+-12 semitones"
-tolerance = "+-1 semitone"
-source = "design choice (the 303 tuning knob is about +-1 octave)"
+# round 1's targets still hold: accent threshold, accent >= 3 dB and brighter, decay 200-2000 ms, accent decay 200 ms, slide 60-120 ms tau, resonance at max, tuning +-12 st
 
 [[pieces]]
-what = "16-note A1-A2 line at 125 BPM in sixteenths, with notes 4, 8 and 12 at velocity 127 and notes 6-7 and 14-15 overlapped (legato); sweep CC74 slowly from 20 to 110 across it"
-shows = "a squelchy acid line; accented notes punch out; the legato pairs glide without a new attack; the cutoff sweep opens the sound smoothly with no zipper noise"
+what = "the demo pattern played by the sequencer for 8 bars at 125 BPM INT, with CC 74 swept 20 to 110 (a harness script with a play command or the panel key)"
+shows = "an acid line in steady 16ths; the accents punch out; the slides glide without a new attack; the rests are silent; the timing is even with no wobble"
 
 [[pieces]]
-what = "A1 held 2 s, saw then square, resonance at max, env mod at max, decay at min then max"
-shows = "the two waveforms are distinct, the resonant sweep is short then long, and there are no clicks, aliasing whistles or DC thumps"
+what = "the same pattern under MIDI clock at 100 then 140 BPM, with Stop then Continue, then Start"
+shows = "the sequencer follows the tempo change, Continue resumes mid-pattern, Start restarts at step 1, and Stop leaves no hanging note"
+
+[[pieces]]
+what = "round 1's two pieces, unchanged"
+shows = "the voice is unchanged by this round apart from the level"
+
+[budget]
+usd = 55
+builder_run = 30
