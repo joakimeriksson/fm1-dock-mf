@@ -1,0 +1,100 @@
+# The spec the maintainer approved: joakimeriksson/fm1-dock-mf#8, comment 7441589491 (edited 2026-12-05T16:50:26Z), agent-ready by joakimeriksson 2026-12-05T16:52:12Z
+# sha256 of the TOML below: dff008e9d71899b98a6a9c30e9175182c8625db523388b872652f45912c8af8b
+[module]
+name = "ACID1"
+dir = "acid1"
+kind = "module"
+base = "$FM1_DOCK/modules/atek303"   # the voice only (atek303/dsp/atek_voice.c + fastmath.h); wrapper pattern from $FM1_DOCK/modules/eminent
+
+[reference]
+what = "Roland TB-303 Bass Line (1981): one VCO (saw, or square shaped from it), a 4-pole diode-ladder low-pass with resonance, a decay envelope on the cutoff, accent and slide"
+source = "ATEK303 voice as carried in fm1-dock modules/atek303 (animatek/FM1-Animatek 564b7a0), which ports Open303 by Robin Schmidt (rosic, www.rs-met.com)"
+licence = "ATEK303 voice: GPL-3.0-or-later; Open303 parts: MIT (LICENSE-open303.txt). Both allow a GPL-3.0 module"
+
+[budgets]                  # enforced: worst block in fm1-emu, RAM and .dock size
+cpu_worst_pct = 35         # one voice; the 4x oversampling and the 6-biquad anti-alias filter are the cost (estimated)
+ram_kib = 16               # voice state is a few hundred bytes; no pattern, fx or canvas (estimated from atek_voice.h)
+flash_kib = 64             # voice + fastmath + wrapper, no fonts or splash image (estimated from atek303's sources)
+polyphony = 1
+
+[design]                   # the operator's answers (comment below the spec, 5 Dec)
+engine = "start from atek303's voice (dsp/atek_voice.c, Open303); improving it, or building something similar, is welcome; the sound stays algorithmic"
+extras = "keep atek303's analog extras (drift, OTA/output saturation, DAC error) and have them on by default; CC 77 scales them, 0 switches them off for a clean, repeatable voice"
+accent = "on/off: velocity >= 100 is accented"
+
+[controls]                 # the MIDI CC map (approved)
+tuning = 3
+slide_time = 5
+waveform = 70
+resonance = 71
+decay = 72
+cutoff = 74
+env_mod = 75
+accent = 76
+extras = 77
+
+[[accept]]
+kind = "pitch"
+what = "tuning, A3 with filter open, resonance and env mod at 0, saw, tuning knob centred"
+note = 57
+hz = 220.0
+cents = 5
+cc = [[74, 127], [71, 0], [75, 0], [77, 0]]   # cutoff open, resonance and env mod 0, extras off (drift would move the pitch)
+
+[[accept]]
+kind = "level"
+what = "level of an accented note (velocity 127) with default panel"
+note = 45
+velocity = 127
+peak_dbfs = -6.0
+db = 4
+
+[[targets]]
+what = "accent threshold"
+value = "velocity >= 100 is accented"
+tolerance = "exact"
+source = "the operator's choice (the 303 accent is on/off per step)"
+
+[[targets]]
+what = "accented vs normal note, same pitch and panel"
+value = "louder by >= 3 dB, and the filter sweep is brighter"
+tolerance = "-"
+source = "Open303 (accent adds to the amplitude and cutoff envelopes)"
+
+[[targets]]
+what = "filter-envelope decay, normal notes (decay knob min to max)"
+value = "200 ms to 2000 ms"
+tolerance = "+-20 %"
+source = "Open303 normalDecay range"
+
+[[targets]]
+what = "filter-envelope decay, accented notes"
+value = "fixed 200 ms, regardless of the decay knob"
+tolerance = "+-20 %"
+source = "Open303 accentDecay"
+
+[[targets]]
+what = "slide: legato note glides, no envelope retrigger"
+value = "pitch reaches within 10 cents of the target in about 3 time constants (60-120 ms tau)"
+tolerance = "+-30 %"
+source = "Open303 slideTime 60 ms; ATEK303 SLIDE_TAU_MS 120"
+
+[[targets]]
+what = "resonance at max"
+value = "a clear resonant peak, no self-oscillation that holds after note off"
+tolerance = "-"
+source = "TB-303 behaviour; Open303 filter"
+
+[[targets]]
+what = "tuning knob range"
+value = "+-12 semitones"
+tolerance = "+-1 semitone"
+source = "design choice (the 303 tuning knob is about +-1 octave)"
+
+[[pieces]]
+what = "16-note A1-A2 line at 125 BPM in sixteenths, with notes 4, 8 and 12 at velocity 127 and notes 6-7 and 14-15 overlapped (legato); sweep CC74 slowly from 20 to 110 across it"
+shows = "a squelchy acid line; accented notes punch out; the legato pairs glide without a new attack; the cutoff sweep opens the sound smoothly with no zipper noise"
+
+[[pieces]]
+what = "A1 held 2 s, saw then square, resonance at max, env mod at max, decay at min then max"
+shows = "the two waveforms are distinct, the resonant sweep is short then long, and there are no clicks, aliasing whistles or DC thumps"
