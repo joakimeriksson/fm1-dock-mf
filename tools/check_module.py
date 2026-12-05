@@ -306,12 +306,13 @@ def check_acceptance(mdir, out, rep, spec, session, size):
         t0 = a["_at"] / 1000
         if a["kind"] == "pitch":
             seg = left[int((t0 + 0.6) * HB_RATE):int((t0 + 1.4) * HB_RATE)]
-            f, strength, edge = pitch(seg, float(a["hz"]))
+            f, strength, edge, k = pitch(seg, float(a["hz"]))
             cents = 1200 * math.log2(f / a["hz"]) if f else None
-            ok = f is not None and not edge and strength >= 0.8 and abs(cents) <= float(a.get("cents", 5))
+            ok = f is not None and k == 1 and not edge and strength >= 0.8 and abs(cents) <= float(a.get("cents", 5))
             rep.check(f"accept: {what}", ok, (f"{f:.2f} Hz, {cents:+.1f} cents from {a['hz']} Hz (±{a.get('cents', 5)}; "
-                      f"correlation {strength:.2f})" if f else "no pitch found") + ("; more than a semitone off" if edge
-                      else ""), measured_hz=f, cents=cents)
+                      f"correlation {strength:.2f})" if f else "no pitch found") +
+                      (f"; it plays {multiple_name(k)}" if k > 1 else "") +
+                      ("; more than a semitone off" if edge else ""), measured_hz=f, cents=cents, multiple=k)
         else:
             seg = left[int((t0 + 0.1) * HB_RATE):int((t0 + 1.4) * HB_RATE)]
             p = dbfs(max((abs(v) for v in seg), default=0))
@@ -320,29 +321,49 @@ def check_acceptance(mdir, out, rep, spec, session, size):
                       peak_dbfs=round(p, 2))
 
 
+SUBPERIOD = 0.9         # a fraction 1/k of the period correlating this well (of the period's): the tone is k x higher
+MULTIPLES = range(2, 9)
+
+
 def pitch(seg, hz):
-    """the fundamental near hz (within a semitone) of samples seg: (Hz, normalised correlation, at the edge)"""
+    """the fundamental of samples seg, looked for within a semitone of hz: (Hz, normalised correlation, at the edge,
+    k). A tone k times higher repeats at hz's period too, so the period's fractions 1/2 .. 1/8 are measured as well:
+    the largest k whose 1/k correlates at least SUBPERIOD of the period's is the multiple, and Hz is k times the
+    period's. (A note whose fundamental is some 13 dB weaker than its second harmonic reads as an octave up.)"""
     if len(seg) < 4000:
-        return None, 0.0, False
+        return None, 0.0, False, 1
     m = sum(seg) / len(seg)
     x = [v - m for v in seg]
     lag0 = HB_RATE / hz
     lo, hi = int(lag0 / 2 ** (1 / 12)) - 1, int(lag0 * 2 ** (1 / 12)) + 2
     n = len(x) - hi
     if n < 1000:
-        return None, 0.0, False
+        return None, 0.0, False, 1
     e0 = sum(v * v for v in x[:n]) or 1.0
-    r = {}
-    for lag in range(max(2, lo), hi + 1):
+
+    def corr(lag):
         num = sum(x[i] * x[i + lag] for i in range(n))
         e1 = sum(v * v for v in x[lag:lag + n]) or 1.0
-        r[lag] = num / math.sqrt(e0 * e1)
+        return num / math.sqrt(e0 * e1)
+    r = {lag: corr(lag) for lag in range(max(2, lo), hi + 1)}
     best = max(r, key=r.get)
     edge = best in (min(r), max(r))
     a, b, c = r.get(best - 1, r[best]), r[best], r.get(best + 1, r[best])
     den = a - 2 * b + c
     frac = best + (0.5 * (a - c) / den if den else 0.0)
-    return HB_RATE / frac, b, edge
+    k = 1
+    if b > 0:
+        for mult in MULTIPLES:
+            sub = frac / mult
+            if sub < 2:
+                break
+            if max(corr(lag) for lag in {int(sub), int(sub) + 1}) >= SUBPERIOD * b:
+                k = mult
+    return k * HB_RATE / frac, b, edge, k
+
+
+def multiple_name(k):
+    return {2: "an octave up", 4: "two octaves up", 8: "three octaves up"}.get(k, f"{k}x the asked pitch")
 
 
 # ---- what was checked, with what, and what came out

@@ -1,0 +1,8 @@
+# a test fixture of the check itself (tests/broken/expect.py), not a dispatcher-written spec
+[[accept]]
+kind = "level"
+what = "level at velocity 100"
+note = 60
+velocity = 100
+peak_dbfs = -15.0
+db = 3

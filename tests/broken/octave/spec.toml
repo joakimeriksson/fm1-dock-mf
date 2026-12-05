@@ -1,0 +1,7 @@
+# a test fixture of the check itself (tests/broken/expect.py), not a dispatcher-written spec
+[[accept]]
+kind = "pitch"
+what = "tuning, A4"
+note = 69
+hz = 440.0
+cents = 3
