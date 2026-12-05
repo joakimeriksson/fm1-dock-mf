@@ -96,6 +96,7 @@ MAX_MODULE = 4 * 1024 * 1024
 NAME_OK = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*$")
 SECRET = re.compile(r"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|sk-ant-[A-Za-z0-9_-]{20,}|"
                     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}")
+MAX_POST = 60_000                                       # characters a posted text keeps (GitHub allows 65 536)
 IGNORED = ("build/", ".DS_Store")                       # sandbox paths an agent may leave (never imported)
 AGENT_ENV = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "SHELL", "TERM",
              "JIELI_TOOLCHAIN", "FM1_LIVE", "HBSIM_IMAGE", "DOCKER_HOST", "DOCKER_CONTEXT", "ANTHROPIC_API_KEY",
@@ -126,12 +127,12 @@ def _sh(*cmd, cwd=None, check=True, env=None, input=None, timeout=None):
     return r.stdout
 
 
-def _claude(role, prompt, cwd, env, tools, dock, budget, timeout, heartbeat):
+def _claude(role, prompt, cwd, env, tools, dirs, budget, timeout, heartbeat):
     """one headless Claude Code run: (output json, 'ok' | 'timeout'). In a session of its own, killed whole at
     timeout; heartbeat() every HEARTBEAT_S while it runs"""
     cmd = ["claude", "-p", "--output-format", "json", "--permission-mode", "dontAsk", "--no-session-persistence",
            "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-           "--max-budget-usd", str(budget), "--add-dir", str(dock), "--allowedTools", *tools]
+           "--max-budget-usd", str(budget), *[x for d in dirs for x in ("--add-dir", str(d))], "--allowedTools", *tools]
     if MODEL:
         cmd += ["--model", MODEL]
     with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
@@ -189,6 +190,12 @@ def _verify(module_dir, dock, out):
         return False, f"check_module: no result after {VERIFY_TIMEOUT_S} s"
 
 
+def _trusted():
+    """the trusted checkout: (its commit, git status's list of what changed there: '' when clean)"""
+    g = ("git", "-c", "core.fsmonitor=false", "-C", FACTORY)
+    return _sh(*g, "rev-parse", "HEAD").strip(), _sh(*g, "status", "--porcelain", "--untracked-files=all").strip()
+
+
 def _launchctl(*args):
     r = subprocess.run(["launchctl", *args], capture_output=True, text=True)
     return r.returncode
@@ -206,6 +213,7 @@ class S:
     gh = staticmethod(lambda *a, check=True: _sh("gh", *a, check=check))
     claude = staticmethod(_claude)
     verify = staticmethod(_verify)
+    trusted = staticmethod(_trusted)
     launchctl = staticmethod(_launchctl)
     notify = staticmethod(_notify)
     remote = staticmethod(lambda repo: f"https://github.com/{repo}.git")
@@ -644,9 +652,15 @@ def label_events(n, name):
 
 
 def check_run(repo, branch, sha):
-    """the module check's latest run on sha: (status, conclusion, id) or None"""
-    runs = ghj("run", "list", "-R", repo, "--branch", branch, "--workflow", CHECK_WORKFLOW[repo], "-L", "10",
-               "--json", "databaseId,headSha,status,conclusion") or []
+    """the module check's latest run on sha: (status, conclusion, id) or None (also when repo has no such workflow
+    yet: GitHub answers 404 until it has run once)"""
+    try:
+        runs = ghj("run", "list", "-R", repo, "--branch", branch, "--workflow", CHECK_WORKFLOW[repo], "-L", "10",
+                   "--json", "databaseId,headSha,status,conclusion") or []
+    except RuntimeError as e:
+        if "HTTP 404" in str(e) and "workflow" in str(e):
+            return None
+        raise
     runs = [r for r in runs if r["headSha"] == sha]
     return (runs[0]["status"], runs[0]["conclusion"], runs[0]["databaseId"]) if runs else None
 
@@ -664,8 +678,18 @@ def agent_prs():
 
 # ---- GitHub writes (each one idempotent, or guarded by a mark)
 
+def postable(text):
+    """text as it may go to GitHub: never with something shaped like a credential (Stop), at most MAX_POST
+    characters. Agents' texts are held back before this (agent()); this is the last gate for every text"""
+    if SECRET.search(text):
+        raise Stop("a text to post had something shaped like a credential in it, so it was not posted")
+    return text if len(text) <= MAX_POST else \
+        text[:MAX_POST] + f"\n\n[cut at {MAX_POST} characters: the rest is in the run's log on the factory's Mac]"
+
+
 def say(repo, kind, n, body, a, mark=None):
     """a comment, once: with mark, not again if a comment carrying it exists"""
+    body = postable(body)
     if mark:
         item = pr(repo, n) if kind == "pr" else ghj("issue", "view", str(n), "-R", repo, "--json", "comments")
         if any(mark in c["body"] for c in item.get("comments", [])):
@@ -688,6 +712,7 @@ def label(repo, kind, n, a, add=(), remove=()):
 
 def stop(repo, kind, n, a, why, key):
     """the agents stop here: needs-human and one comment saying why (once per key)"""
+    why = SECRET.sub("[held back]", why)
     print(f"  stop {repo}#{n}: {why}")
     label(repo, kind, n, a, add=["needs-human"])
     say(repo, kind, n, f"The factory stopped: {why}\n\nOver to the maintainer.", a, mark=STOP_MARK.format(key))
@@ -695,10 +720,14 @@ def stop(repo, kind, n, a, why, key):
 
 # ---- an agent run
 
-def agent(role, data, sandbox, item, dock, recheck):
-    """run role's agent in sandbox (fm1-dock's tree at dock, read-only): (text, entry); entry['outcome'] is ok,
-    error, timeout, budget or denied. recheck() -> grant is asked immediately before the agent starts: a denial (or
-    any failure to verify) and nothing runs; the run's cap is the smaller of the role's and what the grant has left"""
+def agent(role, data, sandbox, item, dock, recheck, module=None, read=()):
+    """run role's agent in sandbox (fm1-dock's tree at dock and the directories in read: read-only): (text, entry);
+    entry['outcome'] is ok, error, timeout, budget, denied or held (its text had something shaped like a credential:
+    entry['why'] says so; the text stays in the run's log). recheck() -> grant is asked immediately before the agent
+    starts: a denial (or any failure to verify) and nothing runs; the run's cap is the smaller of the role's and what
+    the grant has left. The builder and fixer edit only modules/<module>/ and build/ in their sandbox"""
+    if role in ("builder", "fixer") and not module:
+        raise ValueError(f"{role}: which module it edits")
     try:
         g = recheck()
     except Exception as e:                          # noqa: BLE001: fail closed
@@ -712,7 +741,9 @@ def agent(role, data, sandbox, item, dock, recheck):
     trusted = f"{sys.executable} {FACTORY}/tools"
     tools = ["Read", "Grep", "Glob"]
     if role in ("builder", "fixer"):
-        tools += ["Edit", "Write", f"Bash({trusted}/check_module.py:*)", f"Bash({trusted}/hbsim.py:*)",
+        root = Path(sandbox).resolve()                  # //: an absolute path in a rule; Edit covers Write too
+        tools += [f"Edit(/{root}/modules/{module}/**)", f"Edit(/{root}/build/**)",
+                  f"Bash({trusted}/check_module.py:*)", f"Bash({trusted}/hbsim.py:*)",
                   f"Bash(python3 {FACTORY}/tools/check_module.py:*)", f"Bash(python3 {FACTORY}/tools/hbsim.py:*)",
                   "Bash(ls:*)", "Bash(tail:*)", "Bash(head:*)", "Bash(wc:*)"]
     prompt = (FACTORY / "agents" / f"{role}.md").read_text() + "\n\n# Your input\n\n" + \
@@ -740,7 +771,7 @@ def agent(role, data, sandbox, item, dock, recheck):
 
     out, how = {}, "ok"
     try:
-        out, how = S.claude(role, prompt, sandbox, env, tools, dock, cap, TIMEOUT_S[role], heartbeat)
+        out, how = S.claude(role, prompt, sandbox, env, tools, [dock, *read], cap, TIMEOUT_S[role], heartbeat)
     except Exception as e:                              # noqa: BLE001: recorded, then raised again below
         out = {"is_error": True, "subtype": f"{type(e).__name__}: {e}"}
         how = "crash"
@@ -762,7 +793,15 @@ def agent(role, data, sandbox, item, dock, recheck):
                       **({"problem": f"{what}: {why} ({stamp()})"} if outcome != "ok" else {}))
         publish_status()
         S.notify(f"{role} {'finished' if outcome == 'ok' else outcome}", f"{item}: ${out.get('total_cost_usd') or 0:.2f}")
-    return (out.get("result") or "").strip(), entry
+    text = (out.get("result") or "").strip()
+    if entry["outcome"] == "ok" and SECRET.search(text):
+        why = (f"the {role} agent's text had something shaped like a credential in it, so none of it was posted; "
+               f"it is in the run's log on the factory's Mac ({run_id})")
+        ledger({"phase": "held", "run": run_id, "role": role, "item": item, "why": why})
+        update_status(problem=f"{what}: held back ({stamp()})")
+        publish_status()
+        return "", dict(entry, outcome="held", why=why)
+    return text, entry
 
 
 def fence(tag, text):
@@ -1047,6 +1086,9 @@ def do_triage(n, a):
     box = HOME / "sandbox" / f"triage-{n}"
     export(clone(FACTORY_REPO), "origin/main", box)
     text, entry = agent("triage", data, box, f"issue-{n}", dock, lambda: authorize_triage(n))
+    if entry["outcome"] == "held":
+        stop(DOCK_REPO, "issue", n, a, entry["why"], f"triage-{n}")
+        return
     if entry["outcome"] != "ok" or "## Draft spec" not in text:
         print(f"  triage #{n}: no spec came back ({entry['outcome']})")
         return
@@ -1115,13 +1157,39 @@ def open_pr(n, ap, branch, text, verdict, a):
         return
     if not any(p["state"] == "OPEN" for p in prs_for(FACTORY_REPO, branch)):
         S.gh("pr", "create", "-R", FACTORY_REPO, "--draft", "--base", "main", "--head", branch,
-             "--title", f"{ap['dir'].upper()}: new module (agent)", "--body", pr_body(text, n, ap, verdict))
+             "--title", f"{ap['dir'].upper()}: new module (agent)", "--body", postable(pr_body(text, n, ap, verdict)))
     num = next(p["number"] for p in prs_for(FACTORY_REPO, branch) if p["state"] == "OPEN")
     Job(f"build-{n}").set(phase="pr", pr=num)
     label(DOCK_REPO, "issue", n, a, add=["agent-building"])
     say(DOCK_REPO, "issue", n, f"The builder agent has a draft pull request for this: {FACTORY_REPO}#{num} "
         f"(branch `{branch}`).", a, mark=BUILT_MARK.format(num))
     Job(f"build-{n}").set(phase="done")
+
+
+def trusted_head():
+    """the trusted checkout's commit, recorded before an agent runs; Stop if it has changes"""
+    head, dirty = S.trusted()
+    if dirty:
+        raise Stop(f"the trusted checkout ({FACTORY}) has changes, so nothing is judged with it: "
+                   f"{dirty.splitlines()[0][:100]}")
+    return head
+
+
+def check_trusted(job):
+    """before the trusted check judges: the checkout is clean and at the commit recorded before the agent ran"""
+    head, dirty = S.trusted()
+    if dirty or head != job.get("trusted"):
+        raise Stop(f"the trusted checkout ({FACTORY}) changed after the agent started (" +
+                   (f"changes: {dirty.splitlines()[0][:100]}" if dirty else
+                    f"at {head[:7]}, not {(job.get('trusted') or 'unrecorded')[:7]}") +
+                   "), so its check was not run and nothing was published")
+
+
+def trusted_problem():
+    """why nothing may start: the trusted checkout has changes (None when it is clean)"""
+    head, dirty = S.trusted()
+    return f"the trusted checkout ({FACTORY}) has changes: nothing runs ({dirty.splitlines()[0][:100]})" \
+        if dirty else None
 
 
 def operator_here():
@@ -1187,9 +1255,13 @@ def do_builder(n, a):
             dock = dock_tree()
             box = HOME / "sandbox" / f"build-{d}"
             before = export(wt, spec_sha, box)
+            job.set(trusted=trusted_head())
             text, entry = agent("builder", fence("spec", ap["toml"]) + f"\nRequest: {DOCK_REPO}#{n}\nDirectory: "
                                 f"modules/{d}/ (spec.toml is there, as approved: do not change it)\n", box,
-                                f"issue-{n}", dock, recheck)
+                                f"issue-{n}", dock, recheck, module=d)
+            if entry["outcome"] == "held":
+                job.set(phase="held")
+                raise Stop(entry["why"])
             if entry["outcome"] != "ok":
                 job.set(phase="failed", why=entry["outcome"])
                 print(f"  builder #{n}: the run ended: {entry['outcome']} (attempt {job.get('attempts')} of "
@@ -1207,6 +1279,7 @@ def do_builder(n, a):
             c = commit(wt, title[:72], "Built by the builder agent; the pull request has its account.", trail)
             job.set(phase="committed", commit=c, body=text)
         if job.get("phase") != "verified":
+            check_trusted(job)
             ok, report = S.verify(wt / "modules" / d, dock_tree("fm1-dock-verify"), HOME / "checks" / job.id)
             job.set(phase="verified", verdict="passes" if ok else "**fails** (see CI)", report=report[-4000:])
         verdict = job.get("verdict")
@@ -1284,12 +1357,16 @@ def do_fixer(n, a):
         dock = dock_tree()
         box = HOME / "sandbox" / f"fix-{d}"
         before = export(wt, sha0, box)
+        job.set(trusted=trusted_head())
         ops = policy()["operators"]
         comments = "\n\n".join(f"--- {c['author']['login']} (operator):\n{c['body']}"
                                for c in p["comments"] if c["author"]["login"] in ops)    # others' are not input
         text, entry = agent("fixer", fence("report", report or "(no FAIL lines in the CI log: run the check)") +
                             fence("spec", spec_text or "") + fence("comments", comments) +
-                            f"\nDirectory: modules/{d}/\n", box, f"pr-{n}", dock, recheck)
+                            f"\nDirectory: modules/{d}/\n", box, f"pr-{n}", dock, recheck, module=d)
+        if entry["outcome"] == "held":
+            job.set(phase="held")
+            raise Stop(entry["why"])
         if entry["outcome"] != "ok":
             job.set(phase="failed", why=entry["outcome"])
             return
@@ -1307,6 +1384,7 @@ def do_fixer(n, a):
             return
         trail = dict(trailers_of(wt, sha0), **{"Factory-Role": "fixer", "Factory-Attempt": str(job.get("claimed"))})
         c = commit(wt, f"{d}: the fixer's change for CI at {sha0[:7]}", "", trail)
+        check_trusted(job)
         ok, _ = S.verify(wt / "modules" / d, dock_tree("fm1-dock-verify"), HOME / "checks" / job.id)
         job.set(phase="committed", commit=c, verdict="passes" if ok else "fails", body=text)
         publish_fix(n, a, job, wt, branch, sha0, d)
@@ -1330,19 +1408,25 @@ def publish_fix(n, a, job, wt, branch, sha0, d):
 
 
 def find_reviewer(st):
-    out = []
-    for repo in (FACTORY_REPO, DOCK_REPO):
-        prs = ghj("pr", "list", "-R", repo, "--state", "open", "-L", "30",
-                  "--json", "number,headRefName,headRefOid,files,comments") or []
-        for p in prs:
-            if not any(f["path"].startswith("modules/") for f in p.get("files", [])):
-                continue
-            if any(REVIEW_MARK.format(p["headRefOid"]) in c["body"] for c in p.get("comments", [])):
-                continue
-            run = check_run(repo, p["headRefName"], p["headRefOid"])
-            if run and run[0] == "completed" and run[1] == "success" and \
-                    authorized(authorize_pr, repo, p["number"], "reviewer"):
-                out.append((repo, p["number"]))
+    out, failed = [], []
+    for repo in (FACTORY_REPO, DOCK_REPO):              # each on its own: one failing hides nothing of the other's
+        try:
+            prs = ghj("pr", "list", "-R", repo, "--state", "open", "-L", "30",
+                      "--json", "number,headRefName,headRefOid,files,comments") or []
+            for p in prs:
+                if not any(f["path"].startswith("modules/") for f in p.get("files", [])):
+                    continue
+                if any(REVIEW_MARK.format(p["headRefOid"]) in c["body"] for c in p.get("comments", [])):
+                    continue
+                run = check_run(repo, p["headRefName"], p["headRefOid"])
+                if run and run[0] == "completed" and run[1] == "success" and \
+                        authorized(authorize_pr, repo, p["number"], "reviewer"):
+                    out.append((repo, p["number"]))
+        except Exception as e:                          # noqa: BLE001: shown as the status's problem
+            failed.append(f"{repo}: {type(e).__name__}: {str(e)[:120]}")
+            print(f"  reviewer: {failed[-1]}")
+    if failed:
+        update_status(problem=f"reviewer {stamp()}: " + "; ".join(failed))
     return out[:1]
 
 
@@ -1372,14 +1456,24 @@ def do_reviewer(item, a):
     diff = git("diff", mb, sha0, cwd=base)
     if len(diff) > 150_000:
         diff = diff[:150_000] + "\n[... the diff goes on: read the files in the tree]"
-    box = HOME / "sandbox" / f"review-{repo.split('/')[1]}-{n}"
+    box = HOME / "sandbox" / f"review-{repo.split('/')[1]}-{n}"     # the pull request's tree: read, never run from
     export(base, sha0, box)
+    for root, ds, _ in os.walk(box):                    # an added directory's .claude/ would load its skills, agents,
+        for x in [x for x in ds if x == ".claude"]:     # commands and plugins: the diff shows them, the tree does not
+            remove_tree(Path(root) / x)
+        ds[:] = [x for x in ds if x != ".claude"]
+    home = HOME / "sandbox" / "review-main"             # the working directory: fm1-dock-mf's main, so the run's
+    export(clone(FACTORY_REPO), "origin/main", home)    # CLAUDE.md and project settings are the factory's own
     dirs = sorted({f["path"].split("/")[1] for f in p["files"] if f["path"].startswith("modules/")})
     specs = "".join(fence("spec", (box / "modules" / d / "spec.toml").read_text())
                     for d in dirs if (box / "modules" / d / "spec.toml").is_file())
-    text, entry = agent("reviewer", f"Pull request: {repo}#{n} at {sha0}; its tree is the working directory.\n\n"
+    text, entry = agent("reviewer", f"Pull request: {repo}#{n} at {sha0}; its tree is at {box} (read it there; "
+                        "its .claude/ directories are left out, the diff shows them).\n\n"
                         + fence("description", f"#{n}: {p['title']}\n\n{p['body']}") + fence("diff", diff) + specs,
-                        box, f"{repo.split('/')[1]}-pr-{n}", dock_tree(), recheck)
+                        home, f"{repo.split('/')[1]}-pr-{n}", dock_tree(), recheck, read=[box])
+    if entry["outcome"] == "held":
+        stop(repo, "pr", n, a, entry["why"], f"review-{sha0[:12]}")
+        return
     if entry["outcome"] == "ok" and text.startswith("## Review"):
         say(repo, "pr", n, f"{text}\n\n---\n*The reviewer agent of the module factory ({FACTORY_REPO}), on "
             f"{sha0[:7]} exactly (CI green there): a second read, not a decision.*", a, mark=REVIEW_MARK.format(sha0))
@@ -1567,6 +1661,12 @@ def do_tick(a, plan=False):
             update_status(problem=f"tick {stamp()}: no valid operator authorization: nothing runs")
             publish_status()
             return
+        why = None if plan else trusted_problem()
+        if why:
+            print(f"factory: {why}")
+            update_status(problem=f"tick {stamp()}: {why}")
+            publish_status()
+            return
         problems = []
         try:
             st = work_state()
@@ -1654,6 +1754,9 @@ def main(argv=None):
         return do_tick(a, plan=a.cmd == "plan")
     if a.role not in ROLES or a.n is None:
         raise SystemExit("factory: run ROLE N")
+    why = trusted_problem()
+    if why:
+        raise SystemExit(f"factory: {why}")
     with Locked("lock", wait=False) as lock:
         if not lock.got:
             raise SystemExit("factory: a tick or a run is under way")
