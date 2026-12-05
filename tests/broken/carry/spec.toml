@@ -1,0 +1,17 @@
+# a test fixture of the check itself (tests/broken/expect.py), not a dispatcher-written spec: each [[accept]]
+# starts from the module's defaults, so CC 7 set for the first does not hold for the second
+[[accept]]
+kind = "pitch"
+what = "tuning, A4, with CC 7 up"
+note = 69
+hz = 440.0
+cents = 3
+cc = [[7, 127]]
+
+[[accept]]
+kind = "level"
+what = "level at velocity 100, default panel"
+note = 60
+velocity = 100
+peak_dbfs = -15.0
+db = 3
