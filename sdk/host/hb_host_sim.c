@@ -357,7 +357,8 @@ int main(int argc, char **argv)
     uint32_t frames = 0, blocks_since_draw = 0;
     double worst = 0, total = 0;
     uint32_t nblocks = 0;
-    int32_t peak = 0, clipped = 0;
+    int64_t peak = 0;                   /* (|INT32_MIN| does not fit an int32_t: garbage reaches it) */
+    int32_t clipped = 0;
     double clk_next = 0, clk_every = 0;         /* the clock: its next tick and its length, frames */
     if (argc < 3) { fprintf(stderr, "usage: %s OUT script.txt\n", argv[0]); return 2; }
     if (getenv("KK_BOARD") && !strcmp(getenv("KK_BOARD"), "smk37")) HOST.board = HB_BOARD_SMK37;
@@ -407,8 +408,7 @@ int main(int argc, char **argv)
             for (int i = 0; i < 512; i++) {
                 int32_t v = blk[i];
                 int64_t av = v < 0 ? -(int64_t)v : v;
-                if (v > peak) peak = v;
-                if (-v > peak) peak = -v;
+                if (av > peak) peak = av;
                 if (av > ph[nph - 1].peak) ph[nph - 1].peak = av;
                 if (av > 4 * 32767) ph_note(&ph[nph - 1].wild, &ph[nph - 1].first_wild);
                 else if (av > 32767) ph_note(&ph[nph - 1].clip, &ph[nph - 1].first_clip);
@@ -452,8 +452,8 @@ int main(int argc, char **argv)
     wav_header(wav, frames);
     fclose(wav);
     stats_json(argv[1], frames, 0);
-    printf("%s: %.2f s, peak %d (%.1f dBFS), %d samples over full scale, render worst %.3f ms avg %.3f ms a block (host)\n",
-           wavname, frames / 44100.0, peak, peak ? 20 * __builtin_log10(peak / 32767.0) : -120.0, clipped, worst,
+    printf("%s: %.2f s, peak %lld (%.1f dBFS), %d samples over full scale, render worst %.3f ms avg %.3f ms a block (host)\n",
+           wavname, frames / 44100.0, (long long)peak, peak ? 20 * __builtin_log10(peak / 32767.0) : -120.0, clipped, worst,
            nblocks ? total / nblocks : 0);
     return 0;
 }
