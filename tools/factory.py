@@ -1,56 +1,99 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 """The module factory's dispatcher: finds work on GitHub, runs the agent for it (headless Claude Code on this Mac),
-and does what comes out. The agents never talk to GitHub: this script reads the issues and pull requests, posts the
-comments, pushes branches (only ever agent/*), opens draft pull requests and sets the labels (agents/README.md).
+checks what comes back, and publishes it. Agents never talk to GitHub and never touch git: this script reads the
+issues and pull requests, commits, pushes (only ever agent/* branches, never by force), opens draft pull requests,
+posts comments and sets labels. agents/README.md is the operating manual; this docstring is the reference.
 
-Two repositories: requests for modules are issues on fm1-dock (DOCK_REPO); modules are built and ported here, in the
-factory (FACTORY_REPO): the builder's and the fixer's branches and pull requests are this repository's. The reviewer
-reads module pull requests on both.
+  tools/factory.py open | close [--now] | status       the factory: a tick every TICK_S (launchd), or none
+  tools/factory.py plan                                what a tick would do now; runs nothing
+  tools/factory.py tick [--dry-run] [--roles R,...]    one round: at most one item per role
+  tools/factory.py run ROLE N [--dock] [--dry-run]     one role on one item now (triage/builder: fm1-dock's issue N;
+                                                       fixer: the factory's PR N; reviewer: --dock for fm1-dock's)
+  tools/factory.py run builder 0 --spec F --dry-run    the builder on a local spec file (a trial; never published)
+  tools/factory.py accept N --listened|--hardware [--note T]   the maintainer's verdict on PR N's head commit
+  tools/factory.py labels | ledger | jobs
 
-  tools/factory.py plan                      what a tick would do now, and why; runs nothing
-  tools/factory.py tick [--dry-run]          one round: at most one item per role (launchd runs this)
-  tools/factory.py run triage N              triage fm1-dock's issue N now (also: builder N, the issue's spec)
-  tools/factory.py run fixer N               the fixer on the factory's pull request N
-  tools/factory.py run reviewer N [--dock]   the reviewer on the factory's pull request N (--dock: fm1-dock's)
-  tools/factory.py run builder 0 --spec F --dry-run    the builder on a local spec, never pushed (a trial)
-  tools/factory.py labels                    create the factory's labels on both repositories
-  tools/factory.py ledger                    the runs so far, and what they cost
-  --base BRANCH   what the builder's worktree starts from (default main)
-  --dry-run       run the agent, then print what would be posted or pushed instead of doing it
-  --roles R,...   the roles a tick runs (default triage,reviewer,fixer,builder)
+Two repositories: requests are issues on fm1-dock (DOCK_REPO); modules are built here (FACTORY_REPO).
 
-State is on GitHub (labels, marked comments): any Mac with this script and `gh` signed in can pick work up. Local
-state is ~/.fm1-factory: a clone of each repository (repos/), one worktree per job (wt/), the ledger (ledger.jsonl),
-the agents' logs (logs/), a lock. The agents read fm1-dock's tree (the module contract, its modules) from a fresh
-worktree of its main, which is also their FM1_DOCK.
+Boundaries (enforced here, not only asked for in the prompts):
+  - An agent works in a sandbox: a plain directory exported from git (no .git), so it can run no git and point git
+    at nothing. fm1-dock's tree it reads is a fresh worktree made read-only (all but build/).
+  - Its only commands are the TRUSTED checkout's tools/check_module.py and tools/hbsim.py (the checkout this script
+    runs from), never copies it could edit; Claude Code runs with project settings only (none of the user's allow
+    rules, hooks or plugins), no MCP servers, and an environment without GitHub tokens.
+  - Afterwards every file of the sandbox is compared with the export: a change outside modules/<dir>/, a symlink, a
+    special file, a binary or oversized file, something shaped like a credential, or a change to the approved
+    spec.toml rejects the whole run (needs-human; nothing is published). Only modules/<dir>/'s regular files are
+    copied into a worktree the agent never saw, and committed there by this script.
+  - The check that decides is this checkout's tools/check_module.py on that commit, with a fresh fm1-dock tree.
 
-Limits: one builder at a time and at most MAX_OPEN agent pull requests; FIX_TRIES fixer runs per pull request,
-then needs-human; each run capped at its role's BUDGET_USD. The builder starts only when the maintainer (the
-signed-in gh user, or FACTORY_MAINTAINER) added agent-ready: the label's event is checked, not just its presence."""
+Jobs resume: before working on a request, the request, the branch agent/<dir> and its pull requests are reconciled
+(an open PR: nothing to do; a branch built from this spec without a PR: open the PR; a branch from another spec, or
+a closed PR: needs-human). Local state (~/.fm1-factory/jobs/) keeps a built, verified commit across a crash, so a
+failure while pushing or opening the PR does not rebuild. Pushes are plain (a fast-forward or a new branch), so they
+never overwrite work. Approval binds to the spec: agent-ready must be added by the maintainer after the spec
+comment's last edit, and the spec's SHA-256 is recorded in spec.toml, the commit trailers and the PR. Attempts are
+counted before an agent runs (fixer: the fix-N label first), so a crash still counts.
+
+Scheduling: one lock for ticks and runs. close stops new work at once; a run under way finishes and the job is then
+unloaded (close --now unloads at once, which kills the run: launchd stops the whole process group). Each agent run
+has a time limit (TIMEOUT_S), a cost cap (BUDGET_USD) and must fit under the day's ceiling (DAILY_USD, counting each
+run at its cap until it reports its cost). Status (status.json, written atomically; the pinned 'Factory status'
+issue) says closed, closing, idle, busy, stale or failed; a status that cannot be posted never stops the work."""
 import argparse
 import datetime
 import fcntl
+import hashlib
+import io
 import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+import traceback
 from pathlib import Path
 
-FACTORY = Path(__file__).resolve().parents[1]
+FACTORY = Path(__file__).resolve().parents[1]          # the trusted checkout: its tools are the ones that judge
 HOME = Path(os.environ.get("FACTORY_HOME", Path.home() / ".fm1-factory"))
 FACTORY_REPO = os.environ.get("FACTORY_REPO", "joakimeriksson/fm1-dock-mf")
 DOCK_REPO = os.environ.get("FACTORY_DOCK_REPO", "joakimeriksson/fm1-dock")
 CHECK_WORKFLOW = {FACTORY_REPO: "check.yml", DOCK_REPO: "module-check.yml"}
-MAX_OPEN = 2
-FIX_TRIES = 2
+MAX_OPEN = 2                                            # agent pull requests open at once
+FIX_TRIES = 2                                           # fixer runs per pull request
+BUILD_TRIES = 2                                         # builder runs per request (a spec)
 BUDGET_USD = {"triage": 2.0, "reviewer": 3.0, "builder": 25.0, "fixer": 8.0}
-MODEL = os.environ.get("FACTORY_MODEL", "")             # empty: Claude Code's default
+TIMEOUT_S = {"triage": 900, "reviewer": 1200, "builder": 5400, "fixer": 2700}
+VERIFY_TIMEOUT_S = 2700
+DAILY_USD = float(os.environ.get("FACTORY_DAILY_USD", "40"))
+TICK_S = 600
+HEARTBEAT_S = 300
+MODEL = os.environ.get("FACTORY_MODEL", "")
+JOB = os.environ.get("FACTORY_JOB", "se.fm1.factory")
+STATUS_MARK = "<!-- factory:status -->"
 SPEC_MARK = "<!-- factory:spec -->"
 REVIEW_MARK = "<!-- factory:review sha={} -->"
-LABELS = {                                              # (repositories: d fm1-dock's issues, f the factory's PRs)
+BUILT_MARK = "<!-- factory:built pr={} -->"
+FIX_MARK = "<!-- factory:fix sha={} -->"
+STOP_MARK = "<!-- factory:stopped {} -->"
+BOT = ("fm1 factory", "fm1-factory@users.noreply.github.com")      # the dispatcher's commits
+MAX_FILE = 512 * 1024
+MAX_MODULE = 4 * 1024 * 1024
+NAME_OK = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*$")
+SECRET = re.compile(r"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|sk-ant-[A-Za-z0-9_-]{20,}|"
+                    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}")
+IGNORED = ("build/", ".DS_Store")                       # sandbox paths an agent may leave (never imported)
+AGENT_ENV = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "SHELL", "TERM",
+             "JIELI_TOOLCHAIN", "FM1_LIVE", "HBSIM_IMAGE", "DOCKER_HOST", "DOCKER_CONTEXT", "ANTHROPIC_API_KEY",
+             "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX")
+LABELS = {                                              # (d: fm1-dock's issues, f: the factory's PRs)
     "module-request": ("1d76db", "a request for a new module: the triage agent drafts its spec", "d"),
     "triaged": ("c5def5", "the triage agent posted a draft spec", "d"),
     "agent-ready": ("0e8a16", "the maintainer approved the spec: the builder agent may start", "d"),
@@ -58,69 +101,519 @@ LABELS = {                                              # (repositories: d fm1-d
     "fix-1": ("f9d0c4", "the fixer agent ran once", "f"),
     "fix-2": ("f9d0c4", "the fixer agent ran twice", "f"),
     "needs-human": ("b60205", "the agents stopped: the maintainer decides", "df"),
+    "factory-status": ("5319e7", "the factory's status issue: open or closed, and what it is doing", "f"),
 }
 
-READ = ["Read", "Grep", "Glob"]
-BUILD = READ + ["Edit", "Write", "Bash(tools/check_module.py:*)", "Bash(python3 tools/check_module.py:*)",
-                "Bash(tools/hbsim.py:*)", "Bash(python3 tools/hbsim.py:*)",
-                "Bash(git add:*)", "Bash(git commit:*)", "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)",
-                "Bash(ls:*)", "Bash(tail:*)", "Bash(head:*)", "Bash(wc:*)"]
-TOOLS = {"triage": READ, "reviewer": READ, "builder": BUILD, "fixer": BUILD}
+
+class Stop(Exception):
+    """a job cannot go on without the maintainer (reason in str)"""
 
 
-# ---- GitHub and git
+# ---- the seams: everything outside this process goes through S, so tests can replace it
 
-def sh(*cmd, cwd=None, check=True, env=None):
-    r = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, text=True, env=env)
+def _sh(*cmd, cwd=None, check=True, env=None, input=None, timeout=None):
+    r = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, text=True, env=env, input=input,
+                       timeout=timeout)
     if check and r.returncode:
-        raise SystemExit(f"factory: {' '.join(map(str, cmd))[:200]}: {(r.stderr or r.stdout).strip()[-500:]}")
+        raise RuntimeError(f"{' '.join(map(str, cmd))[:200]}: {(r.stderr or r.stdout).strip()[-500:]}")
     return r.stdout
 
 
-def gh(*args, check=True):
-    return sh("gh", *args, check=check)
+def _claude(role, prompt, cwd, env, tools, dock, budget, timeout, heartbeat):
+    """one headless Claude Code run: (output json, 'ok' | 'timeout'). In a session of its own, killed whole at
+    timeout; heartbeat() every HEARTBEAT_S while it runs"""
+    cmd = ["claude", "-p", "--output-format", "json", "--permission-mode", "dontAsk", "--no-session-persistence",
+           "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+           "--max-budget-usd", str(budget), "--add-dir", str(dock), "--allowedTools", *tools]
+    if MODEL:
+        cmd += ["--model", MODEL]
+    with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out, stderr=err, cwd=cwd, env=env, text=True,
+                             start_new_session=True)       # its own group: killed whole, on time or with us
+
+        def kill():
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(p.pid, sig)
+                    p.wait(20)
+                    return
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    continue
+
+        def on_signal(signum, frame):                   # launchd's bootout, close --now, Ctrl-C: the agent goes too
+            kill()
+            raise SystemExit(f"factory: stopped by signal {signum}")
+        old = {sg: signal.signal(sg, on_signal) for sg in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            p.stdin.write(prompt)
+            p.stdin.close()
+            end = time.monotonic() + timeout
+            how = "ok"
+            while True:
+                try:
+                    p.wait(timeout=max(1, min(HEARTBEAT_S, end - time.monotonic())))
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= end:
+                        kill()
+                        how = "timeout"
+                        break
+                    heartbeat()
+        finally:
+            for sg, h in old.items():
+                signal.signal(sg, h)
+        out.seek(0)
+        err.seek(0)
+        text, etext = out.read(), err.read()
+    try:
+        return json.loads(text), how
+    except json.JSONDecodeError:
+        return {"result": "", "is_error": True, "subtype": f"exit {p.returncode}: {(etext or text)[-300:]}"}, how
+
+
+def _verify(module_dir, dock, out):
+    """the trusted check: this checkout's tools/check_module.py on module_dir (a worktree the agent never saw)"""
+    env = dict(os.environ, FM1_DOCK=str(dock), HBSIM_DOCKER="1")
+    try:
+        r = subprocess.run([sys.executable, FACTORY / "tools" / "check_module.py", "--out", out, module_dir],
+                           capture_output=True, text=True, env=env, timeout=VERIFY_TIMEOUT_S, cwd=FACTORY)
+        return r.returncode == 0, (r.stdout + r.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return False, f"check_module: no result after {VERIFY_TIMEOUT_S} s"
+
+
+def _launchctl(*args):
+    r = subprocess.run(["launchctl", *args], capture_output=True, text=True)
+    return r.returncode
+
+
+def _notify(title, text):
+    if sys.platform == "darwin" and not os.environ.get("FACTORY_QUIET"):
+        q = lambda x: x.replace("\\", "").replace('"', "'")
+        subprocess.run(["osascript", "-e", f'display notification "{q(text)}" with title "fm1 factory" '
+                        f'subtitle "{q(title)}"'], capture_output=True)
+
+
+class S:
+    sh = staticmethod(_sh)
+    gh = staticmethod(lambda *a, check=True: _sh("gh", *a, check=check))
+    claude = staticmethod(_claude)
+    verify = staticmethod(_verify)
+    launchctl = staticmethod(_launchctl)
+    notify = staticmethod(_notify)
+    remote = staticmethod(lambda repo: f"https://github.com/{repo}.git")
+    which = staticmethod(shutil.which)
+    launch_agents = Path.home() / "Library" / "LaunchAgents"
+    now = staticmethod(lambda: datetime.datetime.now().astimezone())
 
 
 def ghj(*args):
-    out = gh(*args)
+    out = S.gh(*args)
     return json.loads(out) if out.strip() else None
 
 
-def maintainer():
-    return os.environ.get("FACTORY_MAINTAINER") or gh("api", "user", "-q", ".login").strip()
+def git(*args, cwd, check=True):
+    """git as the dispatcher runs it: no hooks, no fsmonitor, never a prompt"""
+    return S.sh("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args, cwd=cwd, check=check,
+                env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
 
+
+def stamp(t=None):
+    return f"{t or S.now():%Y-%m-%d %H:%M %Z}"
+
+
+# ---- small files, written atomically
+
+def write_atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+class Locked:
+    """an exclusive flock on HOME/name (blocking, or not: .got)"""
+    def __init__(self, name, wait=True):
+        HOME.mkdir(parents=True, exist_ok=True)
+        self.f = open(HOME / name, "a+")
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            self.got = True
+        except BlockingIOError:
+            self.got = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *e):
+        self.close()
+
+    def close(self):
+        if self.got:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+            self.got = False
+        self.f.close()
+
+
+def busy_elsewhere():
+    """is a tick or a run holding the work lock?"""
+    l = Locked("lock", wait=False)
+    held = not l.got
+    l.close()
+    return held
+
+
+class Job:
+    """one job's local state (HOME/jobs/ID.json): what survives a crash"""
+    def __init__(self, jid):
+        self.id, self.path = jid, HOME / "jobs" / f"{jid}.json"
+        self.d = json.loads(self.path.read_text()) if self.path.exists() else {}
+
+    def get(self, k, default=None):
+        return self.d.get(k, default)
+
+    def set(self, **kw):
+        self.d.update(kw, updated=stamp())
+        write_atomic(self.path, json.dumps(self.d, indent=2) + "\n")
+
+
+# ---- ledger and the day's ceiling
+
+def ledger(entry):
+    HOME.mkdir(parents=True, exist_ok=True)
+    with Locked("ledger.lock"), open(HOME / "ledger.jsonl", "a") as f:
+        f.write(json.dumps({"at": S.now().isoformat(timespec="seconds"), **entry}) + "\n")
+
+
+def ledger_rows(day=None):
+    f = HOME / "ledger.jsonl"
+    rows = [json.loads(x) for x in f.read_text().splitlines() if x.strip()] if f.exists() else []
+    return [r for r in rows if not day or r["at"].startswith(day)]
+
+
+def spent_today():
+    """the day's cost: each finished run's cost, and each started run without an end at its full cap"""
+    rows = ledger_rows(S.now().date().isoformat())
+    ended = {r["run"] for r in rows if r.get("phase") == "end"}
+    return sum((r.get("cost_usd") or 0) for r in rows if r.get("phase", "end") == "end") + \
+        sum(r.get("cap_usd", 0) for r in rows if r.get("phase") == "start" and r["run"] not in ended)
+
+
+def budget_left(role):
+    """(ok, why): may role start now under the day's ceiling?"""
+    spent = spent_today()
+    if spent + BUDGET_USD[role] > DAILY_USD:
+        return False, f"the day's ceiling: ${spent:.2f} of ${DAILY_USD:.2f} spent or reserved, a {role} run may " \
+                      f"cost ${BUDGET_USD[role]:.2f}: nothing more starts today"
+    return True, ""
+
+
+# ---- status: status.json (atomic, under its lock) and the pinned issue
+
+def read_status():
+    f = HOME / "status.json"
+    try:
+        return json.loads(f.read_text()) if f.exists() else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def update_status(**change):
+    """change fields of status.json under its lock; returns the new state"""
+    with Locked("status.lock"):
+        st = read_status()
+        st.update(change)
+        write_atomic(HOME / "status.json", json.dumps(st, indent=2) + "\n")
+        return st
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, TypeError):
+        return False
+    except PermissionError:
+        return True
+
+
+def state_of(st, t=None):
+    """(state, fresh_until): closed, closing, idle, busy, stale; 'failed' is shown beside it (st['problem'])"""
+    t = t or S.now()
+    w = st.get("working")
+    if w and w.get("pid") and not pid_alive(w["pid"]):
+        w = None                                        # a run that died without clearing it
+    beat = datetime.datetime.fromisoformat(w["heartbeat"]) if w else None
+    tick = datetime.datetime.fromisoformat(st["last_tick_iso"]) if st.get("last_tick_iso") else None
+    if not st.get("open"):
+        return ("closing" if w else "closed"), None
+    if w:
+        fresh = beat + datetime.timedelta(seconds=3 * HEARTBEAT_S)
+        return ("busy" if t <= fresh else "stale"), fresh
+    if tick:
+        fresh = tick + datetime.timedelta(seconds=3 * TICK_S)
+        return ("idle" if t <= fresh else "stale"), fresh
+    return "idle", None
+
+
+def status_body(st):
+    state, fresh = state_of(st)
+    w = st.get("working") or {}
+    head = {"closed": "\U0001F534 Closed", "closing": f"\U0001F7E0 Closing: {w.get('what', 'a run')} finishes first",
+            "idle": "\U0001F7E2 Open, idle", "busy": f"\U0001F7E1 Open, busy: {w.get('what', '')}",
+            "stale": "⚪ Open but not heard from: the Mac is asleep or offline"}[state]
+    rows = [("Working on", f"{w['what']} since {w['since']}" if w else "nothing"),
+            ("Last tick", st.get("last_tick") or "–"), ("Open since" if st.get("open") else "Closed since",
+                                                         st.get("since") or "–"),
+            ("Fresh until", stamp(fresh) + " (after that, read this page as stale)" if fresh else "–"),
+            ("Agent pull requests open", f"{st.get('open_prs', '–')} of {MAX_OPEN}"),
+            ("Spent today", f"${spent_today():.2f} of ${DAILY_USD:.2f}")]
+    if st.get("problem"):
+        rows.append(("⚠️ Last problem", st["problem"]))
+    if st.get("last_run"):
+        r = st["last_run"]
+        rows.append(("Last run", f"{r['what']}: {r['outcome']} ({r['at']})"))
+    return (f"{STATUS_MARK}\n## {head}\n\n| | |\n| --- | --- |\n" + "\n".join(f"| {a} | {b} |" for a, b in rows) +
+            f"\n\nOpen, a maintainer's Mac runs a tick every {TICK_S // 60} minutes: triage drafts specs for "
+            f"`module-request` issues on {DOCK_REPO}, the builder starts on `agent-ready` ones, the fixer and the "
+            f"reviewer follow the pull requests. A running agent updates this page every {HEARTBEAT_S // 60} "
+            "minutes; past *Fresh until* nothing here is current.\n\n"
+            "*Kept by `tools/factory.py`; do not edit: it is rewritten.*")
+
+
+def status_issue():
+    st = read_status()
+    n = st.get("issue")
+    if n and (ghj("issue", "view", str(n), "-R", FACTORY_REPO, "--json", "state") or {}).get("state") == "OPEN":
+        return n
+    items = ghj("issue", "list", "-R", FACTORY_REPO, "--state", "open", "--label", "factory-status", "-L", "5",
+                "--json", "number") or []
+    if items:
+        n = items[0]["number"]
+    else:
+        url = S.gh("issue", "create", "-R", FACTORY_REPO, "--title", "Factory status", "--label", "factory-status",
+                   "--body", f"{STATUS_MARK}\n(being set up)").strip()
+        n = int(url.rsplit("/", 1)[1])
+        S.gh("issue", "pin", str(n), "-R", FACTORY_REPO, check=False)
+    update_status(issue=n)
+    return n
+
+
+def publish_status():
+    """post status.json to the status issue; never raises (a failure is kept in status.json, and printed)"""
+    if os.environ.get("FACTORY_DRY_STATUS"):
+        return
+    try:
+        n = status_issue()
+        S.gh("issue", "edit", str(n), "-R", FACTORY_REPO, "--body", status_body(read_status()))
+        update_status(status_error=None)
+    except Exception as e:                              # noqa: BLE001: status never stops the work
+        msg = f"{type(e).__name__}: {str(e)[:200]}"
+        try:
+            update_status(status_error=f"{stamp()}: {msg}")
+        except Exception:                               # noqa: BLE001
+            pass
+        print(f"  (status not posted: {msg})")
+
+
+# ---- git: clones, worktrees, sandboxes
 
 def clone(repo):
-    """this Mac's clone of repo (owner/name), fetched"""
     d = HOME / "repos" / repo.split("/")[1]
     if not (d / ".git").exists():
         d.parent.mkdir(parents=True, exist_ok=True)
-        sh("gh", "repo", "clone", repo, d, "--", "-q")
-    sh("git", "fetch", "-q", "--prune", "origin", cwd=d)
+        git("clone", "-q", S.remote(repo), d, cwd=d.parent)
+    git("fetch", "-q", "--prune", "origin", cwd=d)
     return d
 
 
-def worktree(repo, name, start, branch=None, new_branch=False):
-    """a fresh worktree wt/NAME of repo at origin/START (new_branch: on a new local branch BRANCH)"""
+def fetch_pr(repo, n):
+    """the head of pull request n, fetched (also from a fork): its sha"""
+    d = clone(repo)
+    git("fetch", "-q", "origin", f"+refs/pull/{n}/head:refs/factory/pr/{n}", cwd=d)
+    return git("rev-parse", f"refs/factory/pr/{n}", cwd=d).strip()
+
+
+def remote_sha(repo, branch):
+    out = git("ls-remote", "origin", f"refs/heads/{branch}", cwd=clone(repo)).split()
+    return out[0] if out else None
+
+
+def unlock_tree(p):
+    for root, dirs, files in os.walk(p):
+        os.chmod(root, 0o755)
+        for f in files:
+            fp = os.path.join(root, f)
+            if not os.path.islink(fp):
+                os.chmod(fp, stat.S_IMODE(os.lstat(fp).st_mode) | stat.S_IWUSR)
+
+
+def remove_tree(p):
+    if p.exists() or p.is_symlink():
+        unlock_tree(p)
+        shutil.rmtree(p, ignore_errors=True)
+
+
+def worktree(repo, name, start, branch=None):
+    """a fresh worktree wt/NAME of repo at START (a sha or origin/...), on a new local branch BRANCH if given"""
     base = clone(repo)
     wt = HOME / "wt" / name
-    if wt.exists():
-        sh("git", "worktree", "remove", "--force", wt, cwd=base, check=False)
-        shutil.rmtree(wt, ignore_errors=True)
-    sh("git", "worktree", "prune", cwd=base)
+    git("worktree", "remove", "--force", wt, cwd=base, check=False)
+    remove_tree(wt)
+    git("worktree", "prune", cwd=base)
     wt.parent.mkdir(parents=True, exist_ok=True)
-    if new_branch:
-        sh("git", "worktree", "add", "-q", "-B", branch, wt, f"origin/{start}", cwd=base)
+    if branch:
+        git("worktree", "add", "-q", "-B", branch, wt, start, cwd=base)
     else:
-        sh("git", "worktree", "add", "-q", "--detach", wt, f"origin/{start}", cwd=base)
-        if branch:
-            sh("git", "checkout", "-q", "-B", branch, cwd=wt)
+        git("worktree", "add", "-q", "--detach", wt, start, cwd=base)
     return wt
 
 
-def dock_tree():
-    """fm1-dock's main, fresh: what the agents read the module contract from, and their FM1_DOCK"""
-    return worktree(DOCK_REPO, "fm1-dock", "main")
+def dock_tree(name="fm1-dock"):
+    """fm1-dock's main, a fresh worktree, read-only but its build/: what an agent reads and what a check uses"""
+    wt = worktree(DOCK_REPO, name, "origin/main")
+    (wt / "build").mkdir(exist_ok=True)
+    for root, dirs, files in os.walk(wt):
+        if Path(root) == wt / "build" or (wt / "build") in Path(root).parents:
+            continue
+        for f in files:
+            fp = os.path.join(root, f)
+            if not os.path.islink(fp):
+                os.chmod(fp, stat.S_IMODE(os.lstat(fp).st_mode) & ~0o222)
+        if Path(root) != wt:
+            os.chmod(root, 0o555)
+    return wt
+
+
+def export(repo_dir, sha, dest):
+    """the tree at sha as plain files in dest (no .git): an agent's sandbox. Its manifest: {path: (kind, sha256)}"""
+    remove_tree(dest)
+    dest.mkdir(parents=True)
+    data = subprocess.run(["git", "-C", str(repo_dir), "archive", "--format=tar", sha], capture_output=True,
+                          check=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        t.extractall(dest, filter="data")
+    return manifest(dest)
+
+
+def manifest(root):
+    """{relative path: (kind, sha256 or link target)} of every entry under root, links not followed"""
+    out = {}
+    for dirpath, dirs, files in os.walk(root):
+        for name in dirs + files:
+            p = Path(dirpath) / name
+            rel = p.relative_to(root).as_posix()
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ("link", os.readlink(p))
+            elif stat.S_ISREG(st.st_mode):
+                out[rel] = ("file", hashlib.sha256(p.read_bytes()).hexdigest())
+            elif stat.S_ISDIR(st.st_mode):
+                out[rel] = ("dir", "")
+            else:
+                out[rel] = ("special", "")
+    return out
+
+
+def inspect(sandbox, before, d, spec_toml=None):
+    """the rules for what an agent leaves: [violation, ...]. Outside modules/<d>/ nothing may change (build/ and
+    .DS_Store are ignored, never imported); inside, only regular, small, text files with plain names, no credential,
+    and spec.toml exactly as approved"""
+    after = manifest(sandbox)
+    mod = f"modules/{d}"
+    bad = []
+    for path in sorted(set(before) | set(after)):
+        if before.get(path) == after.get(path):
+            continue
+        if path.startswith(IGNORED) or path in ("build",) or path.endswith("/.DS_Store") or "/__pycache__" in path \
+                or path.startswith("__pycache__"):
+            continue
+        if path == mod and after.get(path, ("dir",))[0] == "dir":
+            continue
+        if not path.startswith(mod + "/"):
+            bad.append(f"{path}: changed outside {mod}/")
+    root = sandbox / mod
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        return bad + [f"{mod}: not a plain directory"]
+    if not root.is_dir():
+        return bad + [f"{mod}: missing"]
+    total = 0
+    for path, (kind, _) in sorted(after.items()):
+        if not path.startswith(mod + "/"):
+            continue
+        rel = path[len(mod) + 1:]
+        if "__pycache__" in rel.split("/") or rel.endswith(".DS_Store"):
+            continue
+        if not all(NAME_OK.match(c) for c in rel.split("/")):
+            bad.append(f"{path}: a name outside [A-Za-z0-9_.+-] (or hidden)")
+        if kind == "link":
+            bad.append(f"{path}: a symbolic link")
+        elif kind == "special":
+            bad.append(f"{path}: not a regular file")
+        elif kind == "file":
+            b = (sandbox / path).read_bytes()
+            total += len(b)
+            if len(b) > MAX_FILE:
+                bad.append(f"{path}: {len(b)} bytes (over {MAX_FILE}): a human adds large files")
+            try:
+                text = b.decode("utf-8")
+            except UnicodeDecodeError:
+                bad.append(f"{path}: not UTF-8 text: a human adds binary files")
+                continue
+            if SECRET.search(text):
+                bad.append(f"{path}: contains something shaped like a credential")
+    if total > MAX_MODULE:
+        bad.append(f"{mod}: {total} bytes in all (over {MAX_MODULE})")
+    if spec_toml is not None:
+        f = root / "spec.toml"
+        if not f.is_file() or f.is_symlink() or f.read_text(errors="replace") != spec_toml:
+            bad.append(f"{mod}/spec.toml: not the approved spec (the dispatcher writes it; an agent may not change it)")
+    return bad
+
+
+def import_module(sandbox, wt, d):
+    """copy modules/<d>/'s regular files (inspected already) from sandbox into the trusted worktree, replacing what
+    was there; then make sure git sees changes there only"""
+    src, dst = sandbox / "modules" / d, wt / "modules" / d
+    remove_tree(dst)
+    for dirpath, dirs, files in os.walk(src):
+        dirs[:] = [x for x in dirs if x != "__pycache__"]
+        for name in files:
+            p = Path(dirpath) / name
+            if name == ".DS_Store" or p.is_symlink() or not p.is_file():
+                continue
+            q = dst / p.relative_to(src)
+            q.parent.mkdir(parents=True, exist_ok=True)
+            q.write_bytes(p.read_bytes())
+    git("add", "-A", "--", f"modules/{d}", cwd=wt)
+    stray = [ln for ln in git("status", "--porcelain", "--untracked-files=all", cwd=wt).splitlines()
+             if not ln[3:].startswith(f"modules/{d}/")]
+    if stray:
+        raise Stop(f"the trusted worktree changed outside modules/{d}/: {stray[:3]}")
+    return bool(git("diff", "--cached", "--name-only", cwd=wt).strip())
+
+
+def commit(wt, subject, body, trailers):
+    msg = subject + "\n\n" + (body.strip() + "\n\n" if body.strip() else "") + \
+        "\n".join(f"{k}: {v}" for k, v in trailers.items()) + "\n"
+    S.sh("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", f"user.name={BOT[0]}",
+         "-c", f"user.email={BOT[1]}", "commit", "-q", "--no-verify", "-F", "-", cwd=wt, input=msg,
+         env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    return git("rev-parse", "HEAD", cwd=wt).strip()
+
+
+def trailers_of(repo_dir, sha):
+    msg = git("log", "-1", "--format=%B", sha, cwd=repo_dir)
+    return dict(m.groups() for m in re.finditer(r"^(Factory-[A-Za-z]+): (.+)$", msg, re.M))
+
+
+# ---- GitHub reads
+
+def maintainer():
+    return os.environ.get("FACTORY_MAINTAINER") or S.gh("api", "user", "-q", ".login").strip()
 
 
 def issue(n):
@@ -129,180 +622,34 @@ def issue(n):
 
 def pr(repo, n):
     return ghj("pr", "view", str(n), "-R", repo, "--json",
-               "number,title,body,labels,headRefName,headRefOid,files,comments,isDraft,state,author")
+               "number,title,body,labels,headRefName,headRefOid,baseRefName,files,comments,isDraft,state,author")
 
 
 def labels_of(item):
     return {l["name"] for l in item.get("labels", [])}
 
 
-def label(repo, kind, n, add=(), remove=(), dry=False):
-    args = [kind, "edit", str(n), "-R", repo, *[x for a in add for x in ("--add-label", a)],
-            *[x for r in remove for x in ("--remove-label", r)]]
-    if dry:
-        print(f"  (dry run) gh {' '.join(args)}")
-    else:
-        gh(*args)
+def comments_api(n):
+    """fm1-dock issue n's comments with their ids and edit times (REST)"""
+    return ghj("api", f"repos/{DOCK_REPO}/issues/{n}/comments", "--paginate") or []
 
 
-def comment(repo, kind, n, body, dry=False):
-    if dry:
-        print(f"  (dry run) comment on {repo} {kind} #{n}:\n" + "\n".join("    | " + ln for ln in body.splitlines()))
-    else:
-        gh(kind, "comment", str(n), "-R", repo, "--body", body)
-
-
-def labelled_by(n, name):
-    """who added label `name` to fm1-dock's issue n last"""
+def label_events(n, name):
     ev = ghj("api", f"repos/{DOCK_REPO}/issues/{n}/events", "--paginate") or []
-    who = [e["actor"]["login"] for e in ev if e.get("event") == "labeled" and e.get("label", {}).get("name") == name]
-    return who[-1] if who else None
+    return [e for e in ev if e.get("event") == "labeled" and e.get("label", {}).get("name") == name]
 
 
-def check_run(repo, branch, sha=None):
-    """the module check's run of branch (at sha) in repo: (status, conclusion, run id), or None"""
-    runs = ghj("run", "list", "-R", repo, "--branch", branch, "--workflow", CHECK_WORKFLOW[repo], "-L", "5",
+def check_run(repo, branch, sha):
+    """the module check's latest run on sha: (status, conclusion, id) or None"""
+    runs = ghj("run", "list", "-R", repo, "--branch", branch, "--workflow", CHECK_WORKFLOW[repo], "-L", "10",
                "--json", "databaseId,headSha,status,conclusion") or []
-    runs = [r for r in runs if not sha or r["headSha"] == sha]
+    runs = [r for r in runs if r["headSha"] == sha]
     return (runs[0]["status"], runs[0]["conclusion"], runs[0]["databaseId"]) if runs else None
 
 
-def spec_of(item, who):
-    """the latest spec comment (SPEC_MARK) by the maintainer, its text"""
-    specs = [c["body"] for c in item.get("comments", []) if SPEC_MARK in c["body"] and c["author"]["login"] == who]
-    return specs[-1] if specs else None
-
-
-def spec_dir(spec):
-    m = re.search(r'^\s*dir\s*=\s*"([a-z0-9_]+)"', spec or "", re.M)
-    return m[1] if m else None
-
-
-# ---- the agents
-
-def ledger(entry):
-    HOME.mkdir(parents=True, exist_ok=True)
-    with open(HOME / "ledger.jsonl", "a") as f:
-        f.write(json.dumps({"at": datetime.datetime.now().isoformat(timespec="seconds"), **entry}) + "\n")
-
-
-def agent(role, data, cwd, item, dock):
-    """run role's agent in cwd (a worktree of the factory) with data appended to its prompt, fm1-dock's tree at dock;
-    its final text, and the ledger entry"""
-    prompt = (FACTORY / "agents" / f"{role}.md").read_text() + "\n\n# Your input\n\n" + \
-        f"fm1-dock (the host: its module contract, docs and modules, to read) is at {dock}; it is also $FM1_DOCK.\n\n" + data
-    cmd = ["claude", "-p", "--output-format", "json", "--permission-mode", "dontAsk", "--no-session-persistence",
-           "--max-budget-usd", str(BUDGET_USD[role]), "--add-dir", str(dock), "--allowedTools", *TOOLS[role]]
-    if MODEL:
-        cmd += ["--model", MODEL]
-    env = dict(os.environ, FM1_FACTORY_ROLE=role, FM1_DOCK=str(dock))
-    print(f"  {role}: claude in {cwd} (budget ${BUDGET_USD[role]:.0f})")
-    r = subprocess.run(cmd, input=prompt, cwd=cwd, capture_output=True, text=True, env=env)
-    try:
-        out = json.loads(r.stdout)
-    except json.JSONDecodeError:
-        out = {"result": "", "is_error": True, "subtype": f"exit {r.returncode}: {(r.stderr or r.stdout)[-300:]}"}
-    entry = {"role": role, "item": item, "cost_usd": out.get("total_cost_usd"), "turns": out.get("num_turns"),
-             "error": out.get("is_error", False), "subtype": out.get("subtype"), "secs": (out.get("duration_ms") or 0) / 1e3}
-    log = HOME / "logs"
-    log.mkdir(parents=True, exist_ok=True)
-    (log / f"{datetime.datetime.now():%Y%m%d-%H%M%S}-{role}-{item}.json").write_text(r.stdout or r.stderr)
-    return (out.get("result") or "").strip(), entry
-
-
-def fence(tag, text):
-    return f"<{tag}>\n{text}\n</{tag}>\n"
-
-
-def verify(wt, d, dock):
-    """the dispatcher's own run of the check: never the agent's word for it"""
-    r = subprocess.run([sys.executable, "tools/check_module.py", d], cwd=wt, capture_output=True, text=True,
-                       env=dict(os.environ, FM1_DOCK=str(dock)))
-    return r.returncode == 0, (r.stdout + r.stderr).strip()
-
-
-# ---- the roles: each finds its work (find) and does one item (do)
-
-def find_triage(state):
-    items = ghj("issue", "list", "-R", DOCK_REPO, "--state", "open", "--label", "module-request", "-L", "50",
-                "--json", "number,labels") or []
-    return [i["number"] for i in items if not {"triaged", "agent-ready", "needs-human"} & labels_of(i)]
-
-
-def do_triage(n, a):
-    it = issue(n)
-    data = fence("issue", f"{DOCK_REPO}#{it['number']}: {it['title']}\n\n{it['body']}\n\n" + "\n\n".join(
-        f"--- comment by {c['author']['login']}:\n{c['body']}" for c in it["comments"]))
-    dock = dock_tree()
-    wt = worktree(FACTORY_REPO, f"triage-{n}", "main")
-    text, entry = agent("triage", data, wt, f"issue-{n}", dock)
-    if entry["error"] or "## Draft spec" not in text:
-        entry["outcome"] = "no spec"
-        print(f"  triage #{n}: no spec came back ({entry['subtype']})")
-    else:
-        comment(DOCK_REPO, "issue", n, f"{SPEC_MARK}\n{text}\n\n---\n*Drafted by the triage agent of the module "
-                f"factory ({FACTORY_REPO}). Add `agent-ready` to approve it as it stands, or edit this comment first: "
-                "the builder works from the latest of these comments by the maintainer, in fm1-dock-mf.*", a.dry_run)
-        label(DOCK_REPO, "issue", n, add=["triaged"], dry=a.dry_run)
-        entry["outcome"] = "spec posted"
-    ledger(entry)
-
-
-def find_builder(state):
-    if state["open_agent_prs"] >= MAX_OPEN:
-        return []
-    items = ghj("issue", "list", "-R", DOCK_REPO, "--state", "open", "--label", "agent-ready", "-L", "20",
-                "--json", "number,labels") or []
-    return [i["number"] for i in items if not {"agent-building", "needs-human"} & labels_of(i)][:1]
-
-
-def do_builder(n, a):
-    who = maintainer()
-    if a.spec:                                  # a local trial: the spec from a file, no issue, never pushed
-        if not a.dry_run:
-            raise SystemExit("factory: --spec only with --dry-run (a spec the maintainer approved lives on an issue)")
-        spec = Path(a.spec).read_text()
-    else:
-        by = labelled_by(n, "agent-ready")
-        if by != who:
-            print(f"  builder #{n}: agent-ready was added by {by}, not the maintainer ({who}): not starting")
-            return
-        spec = spec_of(issue(n), who)
-    d = spec_dir(spec)
-    if not spec or not d:
-        print(f"  builder #{n}: no spec comment by {who} with a dir = \"...\": not starting")
-        return
-    branch = f"agent/{d}"
-    dock = dock_tree()
-    wt = worktree(FACTORY_REPO, f"build-{d}", a.base, branch, new_branch=True)
-    if (wt / "modules" / d).exists():
-        print(f"  builder #{n}: modules/{d} exists on {a.base} already: not starting")
-        if not a.spec:
-            label(DOCK_REPO, "issue", n, add=["needs-human"], dry=a.dry_run)
-        return
-    text, entry = agent("builder", fence("spec", spec) + f"\nRequest: {DOCK_REPO}#{n}\nBranch: {branch}\n", wt,
-                        f"issue-{n}", dock)
-    commits = sh("git", "log", "--oneline", f"origin/{a.base}..HEAD", cwd=wt).strip()
-    ok, report = verify(wt, d, dock) if commits else (False, "no commits")
-    entry.update(outcome="pass" if ok else "fail", commits=len(commits.splitlines()) if commits else 0)
-    ledger(entry)
-    print(f"  builder #{n}: {entry['commits']} commits; check_module {'passes' if ok else 'fails'}")
-    if not commits:
-        comment(DOCK_REPO, "issue", n, f"The builder agent stopped without a commit.\n\n{text[:3000]}", a.dry_run)
-        label(DOCK_REPO, "issue", n, add=["needs-human"], dry=a.dry_run)
-        return
-    body = (text or f"For {DOCK_REPO}#{n}.") + f"\n\n---\n*Built by the builder agent (tools/factory.py) for " \
-        f"{DOCK_REPO}#{n}; this Mac's tools/check_module.py {'passes' if ok else '**fails**'}. CI decides.*"
-    if a.dry_run:
-        print(f"  (dry run) git push origin {branch}; gh pr create -R {FACTORY_REPO} --draft --head {branch}\n" +
-              "\n".join("    | " + ln for ln in body.splitlines()))
-        return
-    sh("git", "push", "-q", "-f", "origin", f"HEAD:refs/heads/{branch}", cwd=wt)
-    gh("pr", "create", "-R", FACTORY_REPO, "--draft", "--base", a.base, "--head", branch,
-       "--title", f"{d.upper()}: new module (agent)", "--body", body)
-    label(DOCK_REPO, "issue", n, add=["agent-building"], dry=a.dry_run)
-    comment(DOCK_REPO, "issue", n, f"The builder agent has a draft pull request for this in {FACTORY_REPO} "
-            f"(branch `{branch}`).", a.dry_run)
+def prs_for(repo, branch):
+    return ghj("pr", "list", "-R", repo, "--head", branch, "--state", "all", "-L", "10",
+               "--json", "number,state,headRefOid") or []
 
 
 def agent_prs():
@@ -311,51 +658,412 @@ def agent_prs():
             if p["headRefName"].startswith("agent/")]
 
 
-def find_fixer(state):
+# ---- GitHub writes (each one idempotent, or guarded by a mark)
+
+def say(repo, kind, n, body, a, mark=None):
+    """a comment, once: with mark, not again if a comment carrying it exists"""
+    if mark:
+        item = pr(repo, n) if kind == "pr" else ghj("issue", "view", str(n), "-R", repo, "--json", "comments")
+        if any(mark in c["body"] for c in item.get("comments", [])):
+            return
+        body = f"{mark}\n{body}"
+    if a.dry_run:
+        print(f"  (dry run) comment on {repo} {kind} #{n}:\n" + "\n".join("    | " + ln for ln in body.splitlines()))
+    else:
+        S.gh(kind, "comment", str(n), "-R", repo, "--body", body)
+
+
+def label(repo, kind, n, a, add=(), remove=()):
+    args = [kind, "edit", str(n), "-R", repo, *[x for l in add for x in ("--add-label", l)],
+            *[x for l in remove for x in ("--remove-label", l)]]
+    if a.dry_run:
+        print(f"  (dry run) gh {' '.join(args)}")
+    else:
+        S.gh(*args)
+
+
+def stop(repo, kind, n, a, why, key):
+    """the agents stop here: needs-human and one comment saying why (once per key)"""
+    print(f"  stop {repo}#{n}: {why}")
+    label(repo, kind, n, a, add=["needs-human"])
+    say(repo, kind, n, f"The factory stopped: {why}\n\nOver to the maintainer.", a, mark=STOP_MARK.format(key))
+
+
+# ---- an agent run
+
+def agent(role, data, sandbox, item, dock):
+    """run role's agent in sandbox (fm1-dock's tree at dock, read-only): (text, entry); entry['outcome'] is ok,
+    error, timeout or budget"""
+    trusted = f"{sys.executable} {FACTORY}/tools"
+    tools = ["Read", "Grep", "Glob"]
+    if role in ("builder", "fixer"):
+        tools += ["Edit", "Write", f"Bash({trusted}/check_module.py:*)", f"Bash({trusted}/hbsim.py:*)",
+                  f"Bash(python3 {FACTORY}/tools/check_module.py:*)", f"Bash(python3 {FACTORY}/tools/hbsim.py:*)",
+                  "Bash(ls:*)", "Bash(tail:*)", "Bash(head:*)", "Bash(wc:*)"]
+    prompt = (FACTORY / "agents" / f"{role}.md").read_text() + "\n\n# Your input\n\n" + \
+        f"Your working directory is a copy of fm1-dock-mf (no git). fm1-dock (the host, to read; read-only) is at " \
+        f"{dock}, also $FM1_DOCK. The check is `{trusted}/check_module.py modules/<dir> --out build/check` and " \
+        f"`{trusted}/hbsim.py modules/<dir> [SCRIPT] --out build/hbsim`: run them exactly so.\n\n" + data
+    env = {k: os.environ[k] for k in AGENT_ENV if k in os.environ}
+    env.update(FM1_DOCK=str(dock), FM1_FACTORY_ROLE=role, HBSIM_DOCKER="1")
+    run_id = f"{S.now():%Y%m%d%H%M%S}-{role}-{item}"
+    what = f"{role} on {item}"
+    ledger({"phase": "start", "run": run_id, "role": role, "item": item, "cap_usd": BUDGET_USD[role]})
+    update_status(working={"what": what, "since": stamp(), "heartbeat": S.now().isoformat(), "pid": os.getpid()})
+    publish_status()
+    S.notify(f"{role} started", item)
+    beats = {"n": 0}
+
+    def heartbeat():
+        beats["n"] += 1
+        st = read_status()
+        if st.get("working"):
+            update_status(working=dict(st["working"], heartbeat=S.now().isoformat()))
+        if beats["n"] % 2 == 0:
+            publish_status()
+
+    out, how = {}, "ok"
+    try:
+        out, how = S.claude(role, prompt, sandbox, env, tools, dock, BUDGET_USD[role], TIMEOUT_S[role], heartbeat)
+    except Exception as e:                              # noqa: BLE001: recorded, then raised again below
+        out = {"is_error": True, "subtype": f"{type(e).__name__}: {e}"}
+        how = "crash"
+        raise
+    finally:
+        sub = out.get("subtype") or ""
+        outcome = ("timeout" if how == "timeout" else "budget" if "budget" in sub else
+                   "error" if out.get("is_error") or how != "ok" else "ok")
+        entry = {"phase": "end", "run": run_id, "role": role, "item": item, "cost_usd": out.get("total_cost_usd"),
+                 "turns": out.get("num_turns"), "outcome": outcome, "subtype": sub[:200],
+                 "secs": (out.get("duration_ms") or 0) / 1e3}
+        ledger(entry)
+        (HOME / "logs").mkdir(parents=True, exist_ok=True)
+        (HOME / "logs" / f"{run_id}.json").write_text(json.dumps(out, indent=2))
+        why = {"timeout": f"stopped after {TIMEOUT_S[role] // 60} min", "budget":
+               f"its ${BUDGET_USD[role]:.0f} cap was used up", "error": f"error: {sub[:120]}", "ok": "done"}[outcome]
+        update_status(working=None, last_run={"what": what, "outcome": why, "at": stamp()},
+                      **({"problem": f"{what}: {why} ({stamp()})"} if outcome != "ok" else {}))
+        publish_status()
+        S.notify(f"{role} {'finished' if outcome == 'ok' else outcome}", f"{item}: ${out.get('total_cost_usd') or 0:.2f}")
+    return (out.get("result") or "").strip(), entry
+
+
+def fence(tag, text):
+    return f"<{tag}>\n{text}\n</{tag}>\n"
+
+
+# ---- the approved spec
+
+def spec_block(text):
+    """the spec's TOML (the first ```toml block of a spec comment, or a whole .toml file), parsed: (toml, data)"""
+    m = re.search(r"```toml\n(.*?)```", text or "", re.S)
+    toml = (m[1] if m else text or "").replace("\r\n", "\n").strip() + "\n"
+    try:
+        data = tomllib.loads(toml)
+    except tomllib.TOMLDecodeError as e:
+        raise Stop(f"the spec's TOML does not parse: {e}")
+    d = data.get("module", {}).get("dir", "")
+    if not re.fullmatch(r"[a-z0-9_]+", d):
+        raise Stop("the spec has no [module] dir = \"...\" (lowercase letters, digits, _)")
+    return toml, data
+
+
+def spec_file(toml, origin):
+    """modules/<dir>/spec.toml as the dispatcher writes it: where it came from, then the TOML exactly"""
+    return f"# The spec the maintainer approved: {origin}\n# sha256 of the TOML below: {sha(toml)}\n" + toml
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def approval(n, who):
+    """the spec the maintainer approved for issue n: {toml, data, sha, origin}. Approval is agent-ready added by the
+    maintainer after the spec comment was last edited; otherwise Stop"""
+    specs = [c for c in comments_api(n) if SPEC_MARK in c["body"] and c["user"]["login"] == who]
+    if not specs:
+        raise Stop(f"no spec comment (marked {SPEC_MARK}) by the maintainer, {who}")
+    c = specs[-1]
+    ev = [e for e in label_events(n, "agent-ready") if e["actor"]["login"] == who]
+    if not ev:
+        raise Stop(f"agent-ready was not added by the maintainer ({who})")
+    if ev[-1]["created_at"] < c["updated_at"]:
+        raise Stop(f"the spec was edited ({c['updated_at']}) after agent-ready was added ({ev[-1]['created_at']}): "
+                   "remove and add agent-ready again to approve the spec as it is now")
+    toml, data = spec_block(c["body"])
+    return {"toml": toml, "data": data, "sha": sha(toml), "dir": data["module"]["dir"],
+            "origin": f"{DOCK_REPO}#{n}, comment {c['id']} (edited {c['updated_at']}), agent-ready {ev[-1]['created_at']}"}
+
+
+# ---- the roles: find work (find_*), do one item (do_*)
+
+def find_triage(st):
+    items = ghj("issue", "list", "-R", DOCK_REPO, "--state", "open", "--label", "module-request", "-L", "50",
+                "--json", "number,labels") or []
+    return [i["number"] for i in items if not {"triaged", "agent-ready", "needs-human"} & labels_of(i)]
+
+
+def do_triage(n, a):
+    it = issue(n)
+    who = maintainer()
+    if any(SPEC_MARK in c["body"] and c["author"]["login"] == who for c in it["comments"]):
+        label(DOCK_REPO, "issue", n, a, add=["triaged"])         # posted before a crash: only the label was missing
+        return
+    data = fence("issue", f"{DOCK_REPO}#{it['number']}: {it['title']}\n\n{it['body']}\n\n" + "\n\n".join(
+        f"--- comment by {c['author']['login']}:\n{c['body']}" for c in it["comments"]))
+    dock = dock_tree()
+    box = HOME / "sandbox" / f"triage-{n}"
+    export(clone(FACTORY_REPO), "origin/main", box)
+    text, entry = agent("triage", data, box, f"issue-{n}", dock)
+    if entry["outcome"] != "ok" or "## Draft spec" not in text:
+        print(f"  triage #{n}: no spec came back ({entry['outcome']})")
+        return
+    try:
+        spec_block(text)
+    except Stop as e:
+        print(f"  triage #{n}: the draft's TOML is unusable ({e}); not posted")
+        return
+    say(DOCK_REPO, "issue", n, f"{SPEC_MARK}\n{text}\n\n---\n*Drafted by the triage agent of the module factory "
+        f"({FACTORY_REPO}). To approve it as it stands, add `agent-ready`. To change it, edit this comment first: the "
+        "builder builds the TOML of the latest of these comments by the maintainer, and only if `agent-ready` was "
+        "added after its last edit.*", a)
+    label(DOCK_REPO, "issue", n, a, add=["triaged"])
+
+
+def find_builder(st):
+    if st["open_agent_prs"] >= MAX_OPEN:
+        return []
+    items = ghj("issue", "list", "-R", DOCK_REPO, "--state", "open", "--label", "agent-ready", "-L", "20",
+                "--json", "number,labels") or []
+    return [i["number"] for i in items if not {"agent-building", "needs-human"} & labels_of(i)][:1]
+
+
+def pr_body(text, n, ap, verdict):
+    return ((text or f"For {DOCK_REPO}#{n}.").strip() +
+            f"\n\n---\n| | |\n| --- | --- |\n| Request | {DOCK_REPO}#{n} |\n| Spec | `{ap['sha'][:16]}` ({ap['origin']}) |\n"
+            f"| This Mac's check | {verdict} |\n| Listened | not yet: `tools/factory.py accept <PR> --listened` |\n"
+            f"| Played on an FM-1 | not yet: `tools/factory.py accept <PR> --hardware` |\n\n"
+            "*Built by the builder agent (tools/factory.py). CI decides; the maintainer listens.*")
+
+
+def reconcile_build(n, ap, a):
+    """what is already published for request n: 'done' (an open or merged PR), 'opened' (a PR made from a branch a
+    crash left), or None (nothing: build). Stop when a human must look"""
+    branch = f"agent/{ap['dir']}"
+    prs = prs_for(FACTORY_REPO, branch)
+    if any(p["state"] == "OPEN" for p in prs):
+        p = next(p for p in prs if p["state"] == "OPEN")
+        label(DOCK_REPO, "issue", n, a, add=["agent-building"])
+        say(DOCK_REPO, "issue", n, f"The builder agent has a draft pull request for this: {FACTORY_REPO}#{p['number']} "
+            f"(branch `{branch}`).", a, mark=BUILT_MARK.format(p["number"]))
+        return "done"
+    if any(p["state"] == "MERGED" for p in prs):
+        return "done"
+    if prs:
+        raise Stop(f"{FACTORY_REPO}#{prs[0]['number']} (branch {branch}) was closed without merging")
+    rsha = remote_sha(FACTORY_REPO, branch)
+    if not rsha:
+        return None
+    t = trailers_of(clone(FACTORY_REPO), rsha)
+    if t.get("Factory-Spec") != ap["sha"] or t.get("Factory-Request") != f"{DOCK_REPO}#{n}":
+        raise Stop(f"branch {branch} exists at {rsha[:7]} but was not built from this spec for this request")
+    job = Job(f"build-{n}")
+    open_pr(n, ap, branch, job.get("body", ""), job.get("verdict", "not recorded (the push was found, not made "
+                                                                        "by this run)"), a)
+    return "opened"
+
+
+def open_pr(n, ap, branch, text, verdict, a):
+    if a.dry_run:
+        print(f"  (dry run) gh pr create -R {FACTORY_REPO} --draft --head {branch}\n" +
+              "\n".join("    | " + ln for ln in pr_body(text, n, ap, verdict).splitlines()))
+        return
+    if not any(p["state"] == "OPEN" for p in prs_for(FACTORY_REPO, branch)):
+        S.gh("pr", "create", "-R", FACTORY_REPO, "--draft", "--base", "main", "--head", branch,
+             "--title", f"{ap['dir'].upper()}: new module (agent)", "--body", pr_body(text, n, ap, verdict))
+    num = next(p["number"] for p in prs_for(FACTORY_REPO, branch) if p["state"] == "OPEN")
+    Job(f"build-{n}").set(phase="pr", pr=num)
+    label(DOCK_REPO, "issue", n, a, add=["agent-building"])
+    say(DOCK_REPO, "issue", n, f"The builder agent has a draft pull request for this: {FACTORY_REPO}#{num} "
+        f"(branch `{branch}`).", a, mark=BUILT_MARK.format(num))
+    Job(f"build-{n}").set(phase="done")
+
+
+def do_builder(n, a):
+    who = maintainer()
+    if a.spec:                                          # a local trial: never published
+        if not a.dry_run:
+            raise SystemExit("factory: --spec only with --dry-run")
+        toml, data = spec_block(Path(a.spec).read_text())
+        ap = {"toml": toml, "data": data, "sha": sha(toml), "dir": data["module"]["dir"], "origin": f"file {a.spec}"}
+    else:
+        try:
+            ap = approval(n, who)
+        except Stop as e:
+            print(f"  builder #{n}: {e}: not starting")
+            return
+    d, branch = ap["dir"], f"agent/{ap['dir']}"
+    job = Job(f"build-{n}" if not a.spec else f"trial-{d}")
+    try:
+        if not a.spec and reconcile_build(n, ap, a):
+            return
+        if job.get("spec") and job.get("spec") != ap["sha"]:
+            job.d = {}                                  # a new spec (approved again): its own attempts
+        wt = HOME / "wt" / f"build-{d}"
+        resumable = job.get("phase") in ("committed", "verified") and job.get("commit") and wt.exists() and \
+            git("rev-parse", "HEAD", cwd=wt, check=False).strip() == job.get("commit")
+        if not resumable:
+            if job.get("attempts", 0) >= BUILD_TRIES:
+                raise Stop(f"the builder ran {BUILD_TRIES} times for this spec without a result")
+            ok, why = budget_left("builder")
+            if not ok:
+                update_status(problem=why)
+                print(f"  builder #{n}: {why}")
+                return
+            job.set(spec=ap["sha"], dir=d, attempts=job.get("attempts", 0) + 1, phase="building")
+            base = clone(FACTORY_REPO)
+            wt = worktree(FACTORY_REPO, f"build-{d}", f"origin/{a.base}", branch)
+            if (wt / "modules" / d).exists():
+                raise Stop(f"modules/{d} exists on {a.base} already")
+            spec_text = spec_file(ap["toml"], ap["origin"])
+            (wt / "modules" / d).mkdir(parents=True)
+            (wt / "modules" / d / "spec.toml").write_text(spec_text)
+            git("add", f"modules/{d}/spec.toml", cwd=wt)
+            trail = {"Factory-Request": f"{DOCK_REPO}#{n}", "Factory-Spec": ap["sha"], "Factory-Role": "builder",
+                     "Factory-Attempt": str(job.get("attempts"))}
+            spec_sha = commit(wt, f"{d}: the approved spec", "", trail)
+            dock = dock_tree()
+            box = HOME / "sandbox" / f"build-{d}"
+            before = export(wt, spec_sha, box)
+            text, entry = agent("builder", fence("spec", ap["toml"]) + f"\nRequest: {DOCK_REPO}#{n}\nDirectory: "
+                                f"modules/{d}/ (spec.toml is there, as approved: do not change it)\n", box,
+                                f"issue-{n}", dock)
+            if entry["outcome"] != "ok":
+                job.set(phase="failed", why=entry["outcome"])
+                print(f"  builder #{n}: the run ended: {entry['outcome']} (attempt {job.get('attempts')} of "
+                      f"{BUILD_TRIES})")
+                return
+            bad = inspect(box, before, d, spec_text)
+            if bad:
+                job.set(phase="rejected", violations=bad)
+                raise Stop("the builder's work broke the factory's rules, so nothing was published:\n\n" +
+                           "\n".join(f"- {b}" for b in bad[:20]))
+            if not import_module(box, wt, d):
+                raise Stop("the builder left no module files")
+            title = next((ln.lstrip("# ").strip() for ln in text.splitlines() if ln.startswith("## ")),
+                         f"{d}: new module")
+            c = commit(wt, title[:72], "Built by the builder agent; the pull request has its account.", trail)
+            job.set(phase="committed", commit=c, body=text)
+        if job.get("phase") != "verified":
+            ok, report = S.verify(wt / "modules" / d, dock_tree("fm1-dock-verify"), HOME / "checks" / job.id)
+            job.set(phase="verified", verdict="passes" if ok else "**fails** (see CI)", report=report[-4000:])
+        verdict = job.get("verdict")
+        print(f"  builder #{n}: check_module {verdict}")
+        if a.dry_run or a.spec:
+            print(f"  (dry run) git push origin {branch} (a new branch, no force); open the draft PR\n" +
+                  "\n".join("    | " + ln for ln in pr_body(job.get("body"), n, ap, verdict).splitlines()))
+            return
+        git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt)      # a new branch: refused if it exists
+        job.set(phase="pushed")
+        open_pr(n, ap, branch, job.get("body"), verdict, a)
+    except Stop as e:
+        if a.spec:
+            print(f"  trial: {e}")
+            return
+        stop(DOCK_REPO, "issue", n, a, str(e), f"build-{n}-{ap['sha'][:12]}")
+
+
+def find_fixer(st):
     out = []
-    for p in state["agent_prs"]:
-        run = check_run(FACTORY_REPO, p["headRefName"], p["headRefOid"])
-        if "needs-human" in labels_of(p) or not run or run[0] != "completed" or run[1] != "failure":
+    for p in st["agent_prs"]:
+        if "needs-human" in labels_of(p):
             continue
-        out.append(p["number"])
+        run = check_run(FACTORY_REPO, p["headRefName"], p["headRefOid"])
+        if run and run[0] == "completed" and run[1] == "failure":
+            out.append(p["number"])
     return out[:1]
 
 
 def do_fixer(n, a):
     p = pr(FACTORY_REPO, n)
-    lb = labels_of(p)
-    tries = sum(f"fix-{i}" in lb for i in range(1, FIX_TRIES + 1))
-    if tries >= FIX_TRIES:
-        comment(FACTORY_REPO, "pr", n, f"CI is still red after {FIX_TRIES} fixer runs: over to the maintainer.", a.dry_run)
-        label(FACTORY_REPO, "pr", n, add=["needs-human"], dry=a.dry_run)
-        return
-    branch = p["headRefName"]
+    sha0, branch = p["headRefOid"], p["headRefName"]
     d = branch.split("/", 1)[1]
-    run = check_run(FACTORY_REPO, branch, p["headRefOid"])
-    failed = gh("run", "view", str(run[2]), "-R", FACTORY_REPO, "--log-failed", check=False)
-    report = "\n".join(ln.split("\t", 2)[-1] for ln in failed.splitlines() if "FAIL" in ln or "ready" in ln)[-6000:]
-    dock = dock_tree()
-    wt = worktree(FACTORY_REPO, f"fix-{d}", branch, branch)
-    spec = (wt / "modules" / d / "spec.toml").read_text() if (wt / "modules" / d / "spec.toml").exists() else ""
-    who = maintainer()
-    comments = "\n\n".join(f"--- {c['author']['login']}{' (maintainer)' if c['author']['login'] == who else ''}:\n"
-                           f"{c['body']}" for c in p["comments"])
-    before = sh("git", "rev-parse", "HEAD", cwd=wt).strip()
-    text, entry = agent("fixer", fence("report", report or "(no FAIL lines in the CI log: run the check)")
-                        + fence("spec", spec) + fence("comments", comments), wt, f"pr-{n}", dock)
-    changed = sh("git", "rev-parse", "HEAD", cwd=wt).strip() != before
-    ok, _ = verify(wt, d, dock) if changed else (False, "")
-    entry.update(outcome="pass" if ok else "fail" if changed else "no change", attempt=tries + 1)
-    ledger(entry)
-    comment(FACTORY_REPO, "pr", n, (text or "The fixer agent gave no account.") + f"\n\n---\n*Fixer run {tries + 1} "
-            f"of {FIX_TRIES} (tools/factory.py); this Mac's check "
-            f"{'passes' if ok else 'fails' if changed else 'was not rerun: no commit'}.*", a.dry_run)
-    if changed and not a.dry_run:
-        sh("git", "push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt)
-    label(FACTORY_REPO, "pr", n, add=[f"fix-{tries + 1}"] + ([] if changed else ["needs-human"]), dry=a.dry_run)
+    job = Job(f"fix-{n}-{sha0[:12]}")
+    if job.get("phase") == "pushed":
+        return                                          # fixed already; CI runs on the new commit
+    try:
+        run = check_run(FACTORY_REPO, branch, sha0)
+        if not run or run[1] != "failure":
+            return
+        tries = sum(f"fix-{i}" in labels_of(p) for i in range(1, FIX_TRIES + 1))
+        if not job.get("claimed"):
+            if tries >= FIX_TRIES:
+                raise Stop(f"CI is still red after {FIX_TRIES} fixer runs")
+            ok, why = budget_left("fixer")
+            if not ok:
+                update_status(problem=why)
+                print(f"  fixer #{n}: {why}")
+                return
+            label(FACTORY_REPO, "pr", n, a, add=[f"fix-{tries + 1}"])     # counted before it runs: a crash counts
+            job.set(claimed=tries + 1, phase="claimed")
+        if fetch_pr(FACTORY_REPO, n) != sha0:
+            return                                      # the PR moved meanwhile: next tick looks again
+        wt = HOME / "wt" / f"fix-{d}"
+        if job.get("phase") == "committed" and wt.exists() and \
+                git("rev-parse", "HEAD", cwd=wt, check=False).strip() == job.get("commit"):
+            publish_fix(n, a, job, wt, branch, sha0, d)  # a crash before the push: push what was built and checked
+            return
+        failed = S.gh("run", "view", str(run[2]), "-R", FACTORY_REPO, "--log-failed", check=False)
+        report = "\n".join(ln.split("\t", 2)[-1] for ln in failed.splitlines() if "FAIL" in ln or "ready" in ln)[-6000:]
+        wt = worktree(FACTORY_REPO, f"fix-{d}", sha0, f"fix/{d}")
+        spec = wt / "modules" / d / "spec.toml"
+        spec_text = spec.read_text() if spec.is_file() and not spec.is_symlink() else None
+        dock = dock_tree()
+        box = HOME / "sandbox" / f"fix-{d}"
+        before = export(wt, sha0, box)
+        who = maintainer()
+        comments = "\n\n".join(f"--- {c['author']['login']}{' (maintainer)' if c['author']['login'] == who else ''}:\n"
+                               f"{c['body']}" for c in p["comments"])
+        text, entry = agent("fixer", fence("report", report or "(no FAIL lines in the CI log: run the check)") +
+                            fence("spec", spec_text or "") + fence("comments", comments) +
+                            f"\nDirectory: modules/{d}/\n", box, f"pr-{n}", dock)
+        if entry["outcome"] != "ok":
+            job.set(phase="failed", why=entry["outcome"])
+            return
+        bad = inspect(box, before, d, spec_text)
+        if bad:
+            job.set(phase="rejected", violations=bad)
+            raise Stop("the fixer's work broke the factory's rules, so nothing was published:\n\n" +
+                       "\n".join(f"- {b}" for b in bad[:20]))
+        if not import_module(box, wt, d):
+            label(FACTORY_REPO, "pr", n, a, add=["needs-human"])
+            say(FACTORY_REPO, "pr", n, (text or "The fixer agent changed nothing.") +
+                f"\n\n---\n*Fixer run {job.get('claimed')} of {FIX_TRIES}, at {sha0[:7]}: no change.*", a,
+                mark=FIX_MARK.format(sha0))
+            job.set(phase="no change")
+            return
+        trail = dict(trailers_of(wt, sha0), **{"Factory-Role": "fixer", "Factory-Attempt": str(job.get("claimed"))})
+        c = commit(wt, f"{d}: the fixer's change for CI at {sha0[:7]}", "", trail)
+        ok, _ = S.verify(wt / "modules" / d, dock_tree("fm1-dock-verify"), HOME / "checks" / job.id)
+        job.set(phase="committed", commit=c, verdict="passes" if ok else "fails", body=text)
+        publish_fix(n, a, job, wt, branch, sha0, d)
+    except Stop as e:
+        stop(FACTORY_REPO, "pr", n, a, str(e), f"fix-{n}-{sha0[:12]}")
 
 
-def find_reviewer(state):
+def publish_fix(n, a, job, wt, branch, sha0, d):
+    c = job.get("commit")
+    if a.dry_run:
+        print(f"  (dry run) git push origin {c[:7]}:{branch} (a fast-forward of {sha0[:7]})")
+        return
+    git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt)          # fast-forward only: never overwrites
+    job.set(phase="pushed")
+    say(FACTORY_REPO, "pr", n, (job.get("body") or "The fixer agent gave no account.") + f"\n\n---\n*Fixer run "
+        f"{job.get('claimed')} of {FIX_TRIES}, on {sha0[:7]}; this Mac's check {job.get('verdict')} at {c[:7]}.*",
+        a, mark=FIX_MARK.format(c))
+
+
+def find_reviewer(st):
     out = []
     for repo in (FACTORY_REPO, DOCK_REPO):
         prs = ghj("pr", "list", "-R", repo, "--state", "open", "-L", "30",
@@ -374,86 +1082,268 @@ def find_reviewer(state):
 def do_reviewer(item, a):
     repo, n = item
     p = pr(repo, n)
-    diff = gh("pr", "diff", str(n), "-R", repo)
-    dirs = sorted({f["path"].split("/")[1] for f in p["files"] if f["path"].startswith("modules/")})
-    dock = dock_tree()
-    wt = worktree(repo, f"review-{repo.split('/')[1]}-{n}", p["headRefName"])
-    specs = "".join(fence("spec", (wt / "modules" / d / "spec.toml").read_text())
-                    for d in dirs if (wt / "modules" / d / "spec.toml").exists())
+    sha0 = fetch_pr(repo, n)
+    if sha0 != p["headRefOid"]:
+        return                                          # moved since it was read: next tick
+    run = check_run(repo, p["headRefName"], sha0)
+    if not run or run[1] != "success":
+        return
+    ok, why = budget_left("reviewer")
+    if not ok:
+        update_status(problem=why)
+        return
+    base = clone(repo)
+    mb = git("merge-base", f"origin/{p['baseRefName']}", sha0, cwd=base).strip()
+    diff = git("diff", mb, sha0, cwd=base)
     if len(diff) > 150_000:
         diff = diff[:150_000] + "\n[... the diff goes on: read the files in the tree]"
-    text, entry = agent("reviewer", f"Pull request: {repo}#{n}; its tree is the working directory.\n\n"
+    box = HOME / "sandbox" / f"review-{repo.split('/')[1]}-{n}"
+    export(base, sha0, box)
+    dirs = sorted({f["path"].split("/")[1] for f in p["files"] if f["path"].startswith("modules/")})
+    specs = "".join(fence("spec", (box / "modules" / d / "spec.toml").read_text())
+                    for d in dirs if (box / "modules" / d / "spec.toml").is_file())
+    text, entry = agent("reviewer", f"Pull request: {repo}#{n} at {sha0}; its tree is the working directory.\n\n"
                         + fence("description", f"#{n}: {p['title']}\n\n{p['body']}") + fence("diff", diff) + specs,
-                        wt, f"{repo.split('/')[1]}-pr-{n}", dock)
-    entry["outcome"] = "review posted" if text.startswith("## Review") else "no review"
-    ledger(entry)
-    if entry["outcome"] == "review posted":
-        comment(repo, "pr", n, f"{REVIEW_MARK.format(p['headRefOid'])}\n{text}\n\n---\n*The reviewer agent of the "
-                f"module factory ({FACTORY_REPO}), at {p['headRefOid'][:7]}: a second read, not a decision.*", a.dry_run)
-    else:
-        print(f"  reviewer {repo}#{n}: no review came back ({entry['subtype']})")
+                        box, f"{repo.split('/')[1]}-pr-{n}", dock_tree())
+    if entry["outcome"] == "ok" and text.startswith("## Review"):
+        say(repo, "pr", n, f"{text}\n\n---\n*The reviewer agent of the module factory ({FACTORY_REPO}), on "
+            f"{sha0[:7]} exactly (CI green there): a second read, not a decision.*", a, mark=REVIEW_MARK.format(sha0))
 
 
 ROLES = {"triage": (find_triage, do_triage), "reviewer": (find_reviewer, do_reviewer),
          "fixer": (find_fixer, do_fixer), "builder": (find_builder, do_builder)}
 
 
-def state():
+# ---- the maintainer's verdict, bound to a commit
+
+def do_accept(n, a):
+    """commit statuses factory/listened and factory/hardware on PR n's head: GitHub keeps them on that commit only,
+    so a new push clears them; only on a commit whose automated check passed"""
+    if not (a.listened or a.hardware):
+        raise SystemExit("factory: accept N --listened and/or --hardware")
+    p = pr(FACTORY_REPO, n)
+    sha0 = p["headRefOid"]
+    run = check_run(FACTORY_REPO, p["headRefName"], sha0)
+    if not run or run[1] != "success":
+        raise SystemExit(f"factory: the check is not green on {sha0[:7]}: accept a commit the check passed")
+    for ctx, on in (("factory/listened", a.listened), ("factory/hardware", a.hardware)):
+        if not on:
+            continue
+        desc = (a.note or ("listened to by the maintainer" if ctx.endswith("listened") else
+                           "played on an FM-1 by the maintainer"))[:140]
+        args = ["api", f"repos/{FACTORY_REPO}/statuses/{sha0}", "-f", "state=success", "-f", f"context={ctx}",
+                "-f", f"description={desc}"]
+        if a.dry_run:
+            print(f"  (dry run) gh {' '.join(args)}")
+        else:
+            S.gh(*args)
+        ledger({"phase": "accept", "run": f"accept-{n}-{sha0[:12]}", "pr": n, "sha": sha0, "context": ctx,
+                "note": desc})
+        print(f"{ctx}: {FACTORY_REPO}#{n} at {sha0[:7]}")
+
+
+# ---- open, close, status, tick
+
+def plist():
+    tools = [S.which(t) for t in ("gh", "claude", "docker")] + [sys.executable]
+    missing = [t for t, w in zip(("gh", "claude", "docker"), tools) if not w]
+    if missing:
+        raise SystemExit(f"factory: not on PATH: {', '.join(missing)}")
+    path = ":".join(dict.fromkeys([*(str(Path(w).parent) for w in tools), "/usr/bin", "/bin", "/usr/sbin", "/sbin"]))
+    env = {"PATH": path, **{k: os.environ[k] for k in ("JIELI_TOOLCHAIN", "FM1_LIVE", "FACTORY_MODEL",
+                                                       "FACTORY_DAILY_USD", "FACTORY_HOME") if os.environ.get(k)}}
+    x = lambda v: v.replace("&", "&amp;").replace("<", "&lt;")
+    log = HOME / "logs" / "tick.log"
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- written by tools/factory.py open; removed by tools/factory.py close -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{JOB}</string>
+  <key>ProgramArguments</key>
+  <array><string>{x(sys.executable)}</string><string>{x(str(FACTORY / "tools" / "factory.py"))}</string><string>tick</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+{chr(10).join(f"    <key>{k}</key><string>{x(v)}</string>" for k, v in env.items())}
+  </dict>
+  <key>StartInterval</key><integer>{TICK_S}</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>{x(str(log))}</string>
+  <key>StandardErrorPath</key><string>{x(str(log))}</string>
+</dict>
+</plist>
+"""
+
+
+def plist_path():
+    return S.launch_agents / f"{JOB}.plist"
+
+
+def loaded():
+    return S.launchctl("print", f"gui/{os.getuid()}/{JOB}") == 0
+
+
+def unload():
+    if loaded():
+        S.launchctl("bootout", f"gui/{os.getuid()}/{JOB}")
+    plist_path().unlink(missing_ok=True)
+
+
+def do_open(a):
+    (HOME / "logs").mkdir(parents=True, exist_ok=True)
+    update_status(open=True, since=stamp(), problem=None)
+    if not loaded():
+        write_atomic(plist_path(), plist())
+        if S.launchctl("bootstrap", f"gui/{os.getuid()}", str(plist_path())):
+            update_status(open=False, problem=f"launchctl bootstrap failed ({stamp()})")
+            publish_status()
+            raise SystemExit("factory: launchctl bootstrap failed")
+    publish_status()
+    S.notify("open", f"a tick every {TICK_S // 60} minutes")
+    print(f"factory open: a tick now, then every {TICK_S // 60} minutes; log {HOME / 'logs' / 'tick.log'}")
+
+
+def do_close(a):
+    """no new work from now. A run under way finishes, then its tick unloads the job (--now: unload at once, which
+    ends the run: launchd stops the job's whole process group; the job resumes at the next open)"""
+    st = update_status(open=False, since=stamp())
+    running = busy_elsewhere()
+    if a.now or not running:
+        unload()
+        w = st.get("working") or {}
+        if running and w.get("pid") and w["pid"] != os.getpid() and pid_alive(w["pid"]):
+            try:
+                os.kill(w["pid"], signal.SIGTERM)       # a run started by hand: it stops its agent and ends
+            except ProcessLookupError:
+                pass
+        if running:
+            update_status(working=None, problem=f"close --now ended {(st.get('working') or {}).get('what', 'a run')}"
+                                                f" ({stamp()}); it resumes at the next open")
+    publish_status()
+    S.notify("closed" if not running or a.now else "closing", "no new work")
+    print("factory closed" + (": the run under way finishes, then the job is unloaded" if running and not a.now
+                              else ""))
+
+
+def do_status(a):
+    st = read_status()
+    state, fresh = state_of(st)
+    print(f"factory {state.upper()} (launchd job {JOB} {'loaded' if loaded() else 'not loaded'}; "
+          f"the lock {'held' if busy_elsewhere() else 'free'})")
+    w = st.get("working")
+    print(f"  working on: {w['what'] + ' since ' + w['since'] if w else 'nothing'}")
+    for k in ("last_tick", "since", "open_prs", "problem", "status_error"):
+        print(f"  {k}: {st.get(k) or '–'}")
+    print(f"  fresh until: {stamp(fresh) if fresh else '–'}")
+    print(f"  spent today: ${spent_today():.2f} of ${DAILY_USD:.2f}")
+    if st.get("open") and not loaded():
+        print("  (open, but the launchd job is not loaded: run open again)")
+
+
+def work_state():
     prs = agent_prs()
     return {"agent_prs": prs, "open_agent_prs": len(prs)}
 
 
-def name_of(item):
-    return f"{item[0]}#{item[1]}" if isinstance(item, tuple) else f"#{item}"
+def name_of(x):
+    return f"{x[0]}#{x[1]}" if isinstance(x, tuple) else f"#{x}"
 
 
-def main():
+def do_tick(a, plan=False):
+    lock = Locked("lock", wait=False)
+    if not lock.got:
+        print("factory: a tick or a run is under way")
+        return
+    try:
+        if not plan and not read_status().get("open"):
+            print("factory: closed")
+            return
+        problems = []
+        try:
+            st = work_state()
+            update_status(open_prs=st["open_agent_prs"])
+            print(f"{FACTORY_REPO} (modules) and {DOCK_REPO} (requests): {st['open_agent_prs']} agent pull requests "
+                  f"open (at most {MAX_OPEN})")
+            for role in [r for r in a.roles.split(",") if r]:
+                if not plan and not read_status().get("open"):
+                    break                               # closed meanwhile: nothing new starts
+                find, do = ROLES[role]
+                try:
+                    todo = find(st)
+                    print(f"{role}: {', '.join(name_of(x) for x in todo) if todo else 'nothing to do'}")
+                    if todo and not plan:
+                        do(todo[0], a)
+                except Exception as e:                  # noqa: BLE001: one role failing does not stop the others
+                    problems.append(f"{role}: {type(e).__name__}: {str(e)[:160]}")
+                    traceback.print_exc()
+        except Exception as e:                          # noqa: BLE001
+            problems.append(f"{type(e).__name__}: {str(e)[:160]}")
+            traceback.print_exc()
+        if not plan:
+            t = S.now()
+            update_status(last_tick=stamp(t), last_tick_iso=t.isoformat(),
+                          **({"problem": f"tick {stamp(t)}: " + "; ".join(problems)} if problems else {}))
+            publish_status()
+    finally:
+        closed = not read_status().get("open")
+        lock.close()
+        if closed and not plan and loaded():
+            unload()                                    # closed during the run: last, as it may end this process
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=("plan", "tick", "run", "labels", "ledger"))
-    ap.add_argument("role", nargs="?", choices=tuple(ROLES))
+    ap.add_argument("cmd", choices=("plan", "tick", "run", "accept", "labels", "ledger", "jobs", "open", "close",
+                                    "status"))
+    ap.add_argument("role", nargs="?")
     ap.add_argument("n", nargs="?", type=int)
     ap.add_argument("--base", default="main")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--dock", action="store_true", help="run reviewer N: N is fm1-dock's pull request")
-    ap.add_argument("--spec", help="builder: a spec from this file instead of an issue (with --dry-run; N is 0)")
-    ap.add_argument("--roles", default="triage,reviewer,fixer,builder", help="the roles a tick runs, in order")
-    a = ap.parse_args()
+    ap.add_argument("--dock", action="store_true")
+    ap.add_argument("--spec")
+    ap.add_argument("--roles", default="triage,reviewer,fixer,builder")
+    ap.add_argument("--now", action="store_true", help="close: unload at once (ends a run under way)")
+    ap.add_argument("--listened", action="store_true")
+    ap.add_argument("--hardware", action="store_true")
+    ap.add_argument("--note")
+    a = ap.parse_args(argv)
+    if a.dry_run:
+        os.environ["FACTORY_DRY_STATUS"] = "1"
+    if a.cmd in ("open", "close", "status"):
+        return {"open": do_open, "close": do_close, "status": do_status}[a.cmd](a)
     if a.cmd == "labels":
         for name, (color, desc, where) in LABELS.items():
             for repo in [r for k, r in (("d", DOCK_REPO), ("f", FACTORY_REPO)) if k in where]:
-                gh("label", "create", name, "-R", repo, "--color", color, "--description", desc, "--force")
+                S.gh("label", "create", name, "-R", repo, "--color", color, "--description", desc, "--force")
                 print(f"label {name} on {repo}")
         return
     if a.cmd == "ledger":
-        f = HOME / "ledger.jsonl"
-        rows = [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+        rows = [r for r in ledger_rows() if r.get("phase", "end") == "end"]
         for r in rows:
-            print(f"{r['at']}  {r['role']:<8} {r['item']:<16} ${r.get('cost_usd') or 0:6.2f}  {r.get('turns') or 0:>3} "
+            print(f"{r['at']}  {r['role']:<8} {r['item']:<18} ${r.get('cost_usd') or 0:6.2f}  {r.get('turns') or 0:>3} "
                   f"turns  {r.get('outcome', '')}")
-        print(f"{len(rows)} runs, ${sum(r.get('cost_usd') or 0 for r in rows):.2f}")
+        print(f"{len(rows)} runs, ${sum(r.get('cost_usd') or 0 for r in rows):.2f}; today ${spent_today():.2f} of "
+              f"${DAILY_USD:.2f}")
         return
-    HOME.mkdir(parents=True, exist_ok=True)
-    lock = open(HOME / "lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("factory: another tick is running")
+    if a.cmd == "jobs":
+        for f in sorted((HOME / "jobs").glob("*.json")):
+            d = json.loads(f.read_text())
+            print(f"{f.stem:<28} {d.get('phase', ''):<10} attempts {d.get('attempts', d.get('claimed', '–'))}  "
+                  f"{d.get('updated', '')}")
         return
-    if a.cmd == "run":
-        if not a.role or a.n is None:
-            raise SystemExit("factory: run ROLE N")
-        n = ((DOCK_REPO if a.dock else FACTORY_REPO), a.n) if a.role == "reviewer" else a.n
-        ROLES[a.role][1](n, a)
-        return
-    st = state()
-    print(f"{FACTORY_REPO} (modules) and {DOCK_REPO} (requests): {st['open_agent_prs']} agent pull requests open "
-          f"(at most {MAX_OPEN}); maintainer {maintainer()}")
-    for role in a.roles.split(","):
-        find, do = ROLES[role]
-        todo = find(st)
-        print(f"{role}: {', '.join(name_of(x) for x in todo) if todo else 'nothing to do'}")
-        if a.cmd == "tick" and todo:
-            do(todo[0], a)
+    if a.cmd == "accept":
+        if a.role is None or not a.role.isdigit():
+            raise SystemExit("factory: accept N --listened|--hardware")
+        return do_accept(int(a.role), a)
+    if a.cmd in ("plan", "tick"):
+        return do_tick(a, plan=a.cmd == "plan")
+    if a.role not in ROLES or a.n is None:
+        raise SystemExit("factory: run ROLE N")
+    with Locked("lock", wait=False) as lock:
+        if not lock.got:
+            raise SystemExit("factory: a tick or a run is under way")
+        item = ((DOCK_REPO if a.dock else FACTORY_REPO), a.n) if a.role == "reviewer" else a.n
+        ROLES[a.role][1](item, a)
 
 
 if __name__ == "__main__":

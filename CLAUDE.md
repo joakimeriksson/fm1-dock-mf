@@ -50,7 +50,13 @@ What it checks:
    with a panel key, a MIDI note and a MIDI chord. Each must sound; the host must load it, strike nothing and see no
    late block; the worst block must stay under **50 % in fm1-emu**.
 
-Effects, BLUETOOTH, BIG SCREEN, stages and packs are built and sized only for now.
+5. **Meets its spec.** A module with `spec.toml` must stay within its `[budgets]` (RAM, the `.dock`'s size, the worst
+   block in fm1-emu) and meet each `[[accept]]`: `kind = "pitch"` (a held note's fundamental, in cents of `hz`) or
+   `kind = "level"` (a held note's peak, in dB of `peak_dbfs`), measured in a harness run of its own.
+
+Effects, BLUETOOTH, BIG SCREEN, stages and packs are built and sized only for now. Every `report.json` records what
+was checked with what: the module's, the factory's and fm1-dock's commits, fm1-live's hash, the toolchain, the
+harness image, and a SHA-256 of every file the check made.
 
 `tools/hbsim.py modules/NAME [SCRIPT]` runs levels 2-3 alone, in seconds. Write your own script in its format
 (`sdk/host/hb_host_sim.c` lists the commands) to test a feature while you work; keep its output under `build/`.
@@ -75,7 +81,8 @@ own reason. Never "fix" them.
   (`hb_module_t`, the panel, the screen). `$FM1_DOCK/modules/sine` is the smallest module that works.
 - **`module.cfg`:** `name`, `version`, `cflags`, `sources`, `includes` (relative to the module's directory: use these,
   not `-I` paths in `cflags`, which are fm1-dock's), `kind`; fm1-dock's `tools/hbmod.py` docstring has every key.
-- **`spec.toml`:** the spec the maintainer approved, beside the module.
+- **`spec.toml`:** the spec the maintainer approved, beside the module, with its SHA-256 in its header. The
+  dispatcher writes it; nobody edits it in a module's pull request (a new spec is approved again on its request).
 - **Licence:** every source file starts with `SPDX-License-Identifier: GPL-3.0-only`, or the licence of the code it
   ports if that one allows it (say so in the file, with the source and its commit).
 
@@ -93,4 +100,8 @@ own reason. Never "fix" them.
 
 Say which kind each claim in a pull request or a commit message is: **measured** (by a command anyone can run again;
 name it), **estimated** (and from what), or **hardware-unverified**. A module that passes every check here has still
-never played on an FM-1: it is untested until a person has played it on one.
+never played on an FM-1: it is untested until a person has played it on one. The maintainer's verdicts are commit
+statuses on the exact commit they judged (`tools/factory.py accept N --listened | --hardware`): `factory/listened`
+and `factory/hardware`, apart from the automated `check`.
+
+The agents and their dispatcher: `agents/README.md`.

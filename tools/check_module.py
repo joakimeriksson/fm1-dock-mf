@@ -32,6 +32,11 @@ Exit 1 if any module fails a check. The checks:
                        SDK), booted in fm1-live, picked, and played: a key on the panel, a MIDI note into the DIN
                        jack, a three-note MIDI chord. Each must sound; the host must load it and strike nothing; no
                        block may overrun; the worst block must stay under CPU_GATE % of the emulator's budget.
+  5. its spec        with modules/NAME/spec.toml: its [budgets] (RAM, .dock size, worst block in fm1-emu) and each
+                       [[accept]] (kind pitch: a held note's fundamental within cents of hz; kind level: its peak
+                       within db of peak_dbfs), in a harness run of its own. config/sessions.json applies to fm1-dock's
+                       own modules only. report.json records provenance (commits, fm1-live, toolchain, harness) and a
+                       SHA-256 of every file the check made.
   Effects, BLUETOOTH, BIG SCREEN, stages and packs are built and sized only for now.
 
 The CPU gate is on the emulator's count. The real FM-1 costs 1.5-2x that (orrery, esq), so CPU_GATE = 50 %
@@ -40,6 +45,7 @@ still untested on hardware. fm1-dock's modules that were over the gate before th
 config/cpu_baseline.json with their own worst %: for them the check is that they do not get worse.
 """
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -48,6 +54,7 @@ import struct
 import subprocess
 import sys
 import time
+import tomllib
 import wave
 from pathlib import Path
 
@@ -161,6 +168,7 @@ class Report:
         return ok
 
     def save(self):
+        self.d["artifacts"] = artifacts(self.out)
         (self.out / "report.json").write_text(json.dumps(self.d, indent=2) + "\n")
 
 
@@ -178,6 +186,7 @@ def check_module(name, out_root, emu=True, baseline=None, dock=False):
     out.mkdir(parents=True, exist_ok=True)
     rep = Report(name, out)
     print(f"{name}:")
+    rep.d["provenance"] = provenance(mdir)
     if not mdir.is_dir():
         rep.check("exists", False, f"no module directory {shown(mdir)}")
         rep.save()
@@ -201,7 +210,11 @@ def check_module(name, out_root, emu=True, baseline=None, dock=False):
               f"{len(blob) / 1024:.1f} KiB of {DEPLOY_MAX // 1024} KiB a deploy file; RAM {size['ram'] / 1024:.1f} KiB, "
               f".ram_text {size['ram_text']} B (hbmod checked their limits)")
 
-    session = json.loads(SESSIONS.read_text()).get(name, {}) if SESSIONS.exists() else {}
+    # config/sessions.json is for fm1-dock's own modules, by name: a module made here (or anywhere else) gets the
+    # standard session, whatever it is called
+    session = json.loads(SESSIONS.read_text()).get(name, {}) if SESSIONS.exists() and \
+        mdir.parent == DOCK / "modules" else {}
+    spec = read_spec(mdir, rep)
     # 2 and 3. runs safely and behaves, on this computer (sdk/host/hb_host_sim.c)
     if h["flags"] & NOT_PLAYED:
         rep.d["sim"] = "skipped: not a synth (effects run through fm1-dock's tests/fx_host.c, not yet here)"
@@ -219,8 +232,159 @@ def check_module(name, out_root, emu=True, baseline=None, dock=False):
     else:
         base = (baseline or {}).get(name) if mdir.parent == DOCK / "modules" else None
         check_emu(mdir, h["name"], out, rep, session, base)
+    if spec is not None:
+        check_acceptance(mdir, out, rep, spec, session, size)
     rep.save()
     return rep.d
+
+
+# ---- 5. what the approved spec asks for (modules/NAME/spec.toml): [budgets] and [[accept]]
+
+HB_RATE = 24e6 / 544                # the FM-1's sample rate: what a module renders for (the WAV header says 44100)
+ACCEPT_KINDS = ("pitch", "level")
+
+
+def read_spec(mdir, rep):
+    """modules/NAME/spec.toml, parsed, or None (no spec: nothing more to accept). A spec that does not parse fails"""
+    f = mdir / "spec.toml"
+    if not f.is_file():
+        return None
+    try:
+        spec = tomllib.loads(f.read_text())
+    except tomllib.TOMLDecodeError as e:
+        rep.check("spec", False, f"spec.toml does not parse: {e}")
+        return None
+    bad = [a for a in spec.get("accept", []) if a.get("kind") not in ACCEPT_KINDS]
+    if bad:
+        rep.check("spec", False, f"[[accept]] kind {bad[0].get('kind')!r} is not one of {', '.join(ACCEPT_KINDS)}")
+    rep.d["spec"] = {"file": str(shown(f)), "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
+    return spec
+
+
+def check_acceptance(mdir, out, rep, spec, session, size):
+    """the spec's own criteria: its budgets (RAM, flash, worst block in fm1-emu) and each [[accept]] (a held note's
+    pitch or level, in a run of the harness of its own)"""
+    b = spec.get("budgets", {})
+    if "ram_kib" in b:
+        rep.check("accept: RAM budget", size["ram"] <= b["ram_kib"] * 1024,
+                  f"{size['ram'] / 1024:.1f} KiB of the spec's {b['ram_kib']} KiB")
+    if "flash_kib" in b:
+        rep.check("accept: flash budget", size["file"] <= b["flash_kib"] * 1024,
+                  f"{size['file'] / 1024:.1f} KiB of the spec's {b['flash_kib']} KiB")
+    if "cpu_worst_pct" in b:
+        cpu = rep.d.get("cpu")
+        if cpu:
+            rep.check("accept: CPU budget", cpu["worst_pct"] <= b["cpu_worst_pct"],
+                      f"worst block {cpu['worst_pct']:.1f} % in fm1-emu, the spec's budget {b['cpu_worst_pct']} %")
+        else:
+            rep.check("accept: CPU budget", False, "not measured (no fm1-emu run: --no-emu, or not a synth)",
+                      warn=True)
+    items = [a for a in spec.get("accept", []) if a.get("kind") in ACCEPT_KINDS]
+    if not items:
+        return
+    lines, at = ["# the spec's [[accept]] criteria (tools/check_module.py writes this)", "0 phase lead"], 3000
+    for i, a in enumerate(items):
+        for num, val in a.get("cc", []):
+            lines.append(f"{at - 100} cc {int(num)} {int(val)}")
+        lines += [f"{at} phase accept{i}", f"{at} on {int(a['note'])} {int(a.get('velocity', 100))}",
+                  f"{at + 1500} off {int(a['note'])}"]
+        a["_at"] = at
+        at += 3000
+    lines.append(f"{at} end")
+    d = out / "accept"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "script.txt").write_text("\n".join(lines) + "\n")
+    r = hbsim.run(mdir, d / "script.txt", out=d, packs=session.get("packs", ()))
+    if not rep.check("accept: harness run", r["ran"] and r["rc"] == 0, "the spec's notes, one by one"
+                     if r["ran"] and r["rc"] == 0 else f"did not run (see {r['log']})"):
+        return
+    w = wave.open(str(r["wav"]))
+    raw = w.readframes(w.getnframes())
+    left = struct.unpack(f"<{len(raw) // 2}h", raw)[::2]
+    for a in items:
+        what = a.get("what") or f"{a['kind']}, MIDI {a['note']}"
+        t0 = a["_at"] / 1000
+        if a["kind"] == "pitch":
+            seg = left[int((t0 + 0.6) * HB_RATE):int((t0 + 1.4) * HB_RATE)]
+            f, strength, edge = pitch(seg, float(a["hz"]))
+            cents = 1200 * math.log2(f / a["hz"]) if f else None
+            ok = f is not None and not edge and strength >= 0.8 and abs(cents) <= float(a.get("cents", 5))
+            rep.check(f"accept: {what}", ok, (f"{f:.2f} Hz, {cents:+.1f} cents from {a['hz']} Hz (±{a.get('cents', 5)}; "
+                      f"correlation {strength:.2f})" if f else "no pitch found") + ("; more than a semitone off" if edge
+                      else ""), measured_hz=f, cents=cents)
+        else:
+            seg = left[int((t0 + 0.1) * HB_RATE):int((t0 + 1.4) * HB_RATE)]
+            p = dbfs(max((abs(v) for v in seg), default=0))
+            want, tol = float(a["peak_dbfs"]), float(a.get("db", 3))
+            rep.check(f"accept: {what}", abs(p - want) <= tol, f"peak {p:.1f} dBFS, the spec's {want:+.1f} ±{tol} dB",
+                      peak_dbfs=round(p, 2))
+
+
+def pitch(seg, hz):
+    """the fundamental near hz (within a semitone) of samples seg: (Hz, normalised correlation, at the edge)"""
+    if len(seg) < 4000:
+        return None, 0.0, False
+    m = sum(seg) / len(seg)
+    x = [v - m for v in seg]
+    lag0 = HB_RATE / hz
+    lo, hi = int(lag0 / 2 ** (1 / 12)) - 1, int(lag0 * 2 ** (1 / 12)) + 2
+    n = len(x) - hi
+    if n < 1000:
+        return None, 0.0, False
+    e0 = sum(v * v for v in x[:n]) or 1.0
+    r = {}
+    for lag in range(max(2, lo), hi + 1):
+        num = sum(x[i] * x[i + lag] for i in range(n))
+        e1 = sum(v * v for v in x[lag:lag + n]) or 1.0
+        r[lag] = num / math.sqrt(e0 * e1)
+    best = max(r, key=r.get)
+    edge = best in (min(r), max(r))
+    a, b, c = r.get(best - 1, r[best]), r[best], r.get(best + 1, r[best])
+    den = a - 2 * b + c
+    frac = best + (0.5 * (a - c) / den if den else 0.0)
+    return HB_RATE / frac, b, edge
+
+
+# ---- what was checked, with what, and what came out
+
+def git_state(path):
+    path = Path(path)
+    top = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top.returncode:
+        return None
+    sha = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", str(path), "status", "--porcelain", "--", "."], capture_output=True,
+                           text=True).stdout.strip()
+    return {"commit": sha, "dirty": bool(dirty)}
+
+
+def file_sha(p):
+    try:
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def provenance(mdir):
+    live = Path(os.environ.get("FM1_LIVE", Path.home() / "work/fm1-emu/target/release/fm1-live")).expanduser()
+    tc = Path(os.environ.get("JIELI_TOOLCHAIN", Path.home() / ".jieli/toolchain")).expanduser()
+    return {"module": {"dir": str(mdir), **(git_state(mdir) or {"commit": None})},
+            "factory": git_state(FACTORY), "fm1_dock": git_state(DOCK),
+            "fm1_live": {"path": str(live), "sha256": file_sha(live), "fm1_emu": os.environ.get("FM1_EMU")},
+            "toolchain": str(tc.resolve()) if tc.exists() else None, "harness": hbsim.harness_id(),
+            "python": sys.version.split()[0], "platform": f"{sys.platform} {os.uname().machine}",
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+
+
+def artifacts(out):
+    """every file the check made (not the harness's objects and binary): path, bytes, sha256"""
+    res = []
+    for p in sorted(out.rglob("*")):
+        rel = p.relative_to(out)
+        if not p.is_file() or rel.parts[0] == "report.json" or "obj" in rel.parts or p.name == "sim":
+            continue
+        res.append({"path": str(rel), "bytes": p.stat().st_size, "sha256": file_sha(p)})
+    return res
 
 
 def levels(wav, windows):

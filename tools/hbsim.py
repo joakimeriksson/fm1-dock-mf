@@ -12,7 +12,8 @@ is kept (-D, -U, -I, -std, -include): -mcpu=r3, -O2 and the like are the chip's.
 modules put code in ELF sections (.ram_text.fm6), which a Mac's linker refuses, so on a Mac both run in Docker
 (HBSIM_IMAGE, default gcc:14), the tree mounted at its own path. The sanitizers' reports go to sanitizer.txt;
 ASan stops the run at the first error, UBSan reports each place once and goes on; the module's own log lines are
-in sim.err."""
+in sim.err. HBSIM_DOCKER=1 uses Docker on Linux too (the factory does: a module's code then runs in a container
+with no network, the trees mounted read-only and only the output directory writable)."""
 import argparse
 import json
 import os
@@ -106,14 +107,10 @@ def run(d, script=SCRIPT, out=None, timeout=600, packs=()):
     runline = f"cd {shlex.quote(str(out))} && rm -f asan.* ubsan.* && {env} timeout -s KILL {timeout - 30} ./sim sim {shlex.quote(str(Path(script).resolve()))} 2> sim.err"
     sh = build + runline + "; echo HBSIM_RC=$?\n"
     (out / "run.sh").write_text(sh)
-    if platform.system() == "Linux":
+    if platform.system() == "Linux" and not os.environ.get("HBSIM_DOCKER"):
         cmd = ["sh", str(out / "run.sh")]
-    else:
-        mounts = []
-        for m in dict.fromkeys(p for p in (DOCK, FACTORY, d, out)):     # each at its own path
-            if not any(m.is_relative_to(x) for x in mounts):
-                mounts.append(m)
-        cmd = ["docker", "run", "--rm", *[x for m in mounts for x in ("-v", f"{m}:{m}")], IMAGE, "sh", str(out / "run.sh")]
+    else:                                           # (the factory always: the module's code runs in the container)
+        cmd = ["docker", "run", "--rm", "--network", "none", *mounts_for(d, out, script), IMAGE, "sh", str(out / "run.sh")]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         log = r.stdout + r.stderr
@@ -137,6 +134,30 @@ def run(d, script=SCRIPT, out=None, timeout=600, packs=()):
     if (out / "sim.json").exists():
         res["stats"] = json.loads((out / "sim.json").read_text())
     return res
+
+
+def mounts_for(d, out, script):
+    """docker -v arguments: the trees the build reads, read-only, each at its own path; only out is written"""
+    ro = []
+    out = Path(out).resolve()
+    for m in dict.fromkeys(Path(p).resolve() for p in (DOCK, FACTORY, d, Path(script).resolve().parent)):
+        if m.is_relative_to(out):
+            continue                                # (inside the writable output: mounted with it)
+        if not any(m.is_relative_to(x) for x in ro):
+            ro = [x for x in ro if not x.is_relative_to(m)] + [m]
+    args = [x for m in ro for x in ("-v", f"{m}:{m}:ro")]
+    return args + ["-v", f"{out}:{out}"]          # (a later mount inside a read-only one is writable)
+
+
+def harness_id():
+    """what builds and runs the harness: the Docker image's id, or this computer's gcc"""
+    try:
+        if platform.system() == "Linux" and not os.environ.get("HBSIM_DOCKER"):
+            return "gcc " + subprocess.run(["gcc", "-dumpfullversion"], capture_output=True, text=True).stdout.strip()
+        r = subprocess.run(["docker", "image", "inspect", IMAGE, "--format", "{{.Id}}"], capture_output=True, text=True)
+        return f"{IMAGE} {r.stdout.strip() or '(not pulled)'}"
+    except OSError as e:
+        return f"unknown ({e})"
 
 
 def shown(p):
