@@ -87,12 +87,14 @@ class World:
         factory.S.which = lambda tool: f"/usr/local/bin/{tool}"
         factory.S.launch_agents = self.tmp / "LaunchAgents"
 
-    def operators(self, logins, job_budget_usd=45, repos=None, mode=0o600):
+    def operators(self, logins, job_budget_usd=45, repos=None, mode=0o600, **limits):
+        """the allowlist; limits: max_round_usd, max_run_usd, daily_usd (written as given: a str is a TOML string)"""
         f = factory.OPERATORS_FILE
         f.parent.mkdir(parents=True, exist_ok=True)
         repos = repos if repos is not None else [factory.FACTORY_REPO, factory.DOCK_REPO]
         f.write_text(f"operators = {json.dumps(logins)}\nrepos = {json.dumps(repos)}\n"
-                     f"job_budget_usd = {job_budget_usd}\n")
+                     f"job_budget_usd = {job_budget_usd}\n" + "".join(f"{k} = {json.dumps(v)}\n"
+                                                                    for k, v in limits.items()))
         f.chmod(mode)
 
     def status_of(self, sha):
@@ -176,6 +178,12 @@ class World:
     def show(self, repo, ref, path):
         return run("git", "-C", self.bare[repo], "show", f"{ref}:{path}")
 
+    def merge(self, repo, n):
+        """the maintainer merges pull request n (main fast-forwards to its head)"""
+        p = self.prs[repo][n]
+        run("git", "-C", self.bare[repo], "update-ref", "refs/heads/main", self.head(repo, p["head"]))
+        p["state"] = "MERGED"
+
     def push_as_someone(self, repo, branch, path, text):
         """another person pushes to branch (the fixer must not overwrite it)"""
         w = self.tmp / f"other-{self.next_id}"
@@ -238,7 +246,7 @@ class World:
     def claude(self, role, prompt, cwd, env, tools, dirs, budget, timeout, heartbeat):
         self.check_fail(("claude", role))
         self.agent_calls.append({"role": role, "cwd": Path(cwd), "env": env, "tools": tools, "dock": dirs[0],
-                                 "dirs": list(dirs), "prompt": prompt})
+                                 "dirs": list(dirs), "prompt": prompt, "budget": budget})
         heartbeat()
         fn = self.agents.get(role)
         return fn(Path(cwd), prompt) if fn else ({"result": "", "is_error": True, "subtype": "no agent"}, "ok")
@@ -325,6 +333,10 @@ class World:
                     items[n]["labels"].add(l)
                     items[n]["events"].append({"event": "labeled", "label": {"name": l},
                                                "actor": {"login": self.gh_user}, "created_at": self.iso()})
+                for l in opts("--remove-label"):
+                    if l in items[n]["labels"]:
+                        items[n]["events"].append({"event": "unlabeled", "label": {"name": l},
+                                                   "actor": {"login": self.gh_user}, "created_at": self.iso()})
                 items[n]["labels"] -= set(opts("--remove-label"))
                 return ""
             if verb == "comment":

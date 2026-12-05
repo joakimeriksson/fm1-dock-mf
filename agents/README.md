@@ -9,7 +9,7 @@ and playing it on an FM-1, before the merge.
 
 | Role | Starts when (and only if authorized) | Gets | Gives back |
 | --- | --- | --- | --- |
-| [triage](triage.md) | an operator labelled an issue here `module-request`, and it has no spec | the issue, and comments up to the label (later ones: operators' only) | a draft spec, which the dispatcher posts |
+| [triage](triage.md) | an operator labelled an issue here `module-request`, and it has no spec; or, for the next round, labelled it `next-round` | the issue, and comments up to the label (later ones: operators' only); for a round, the last spec, the comments since and the module as it stands | a draft spec, which the dispatcher posts |
 | [planner](planner.md) | as the builder, just before it: once per approved spec | the approved spec; reads the rules, the contract and the base module | a plan, which the dispatcher commits as `modules/<dir>/PLAN.md` and posts on the request |
 | [builder](builder.md) | an operator added `agent-ready` after the operator's spec comment was last edited | the approved spec, the plan, and a failed earlier attempt's notes | files in `modules/<dir>/`, and the PR's account |
 | [fixer](fixer.md) | the check is red on a factory job's PR, at a commit the factory pushed (twice per PR at most) | the failing lines, the spec, operators' comments | files in `modules/<dir>/`, and a comment |
@@ -28,8 +28,27 @@ sandbox. It must be a regular file (not a link), owned by the user running the f
 ```toml
 operators = ["joakimeriksson"]                  # GitHub logins; nobody else authorizes paid work
 repos = ["joakimeriksson/fm1-dock-mf", "joakimeriksson/fm1-dock"]
-job_budget_usd = 45                             # one request's build, fixes and reviews together
+job_budget_usd = 45                             # a round's plan, builds, fixes and reviews, when its spec sets none
+# limits on what an approved spec may ask for (optional; the defaults in brackets):
+max_round_usd = 150                             # a spec's [budget] usd at most                  [job_budget_usd]
+max_run_usd = 50                                # a spec's [budget] <role>_run at most           [25: the builder's cap]
+daily_usd = 60                                  # the day's ceiling, over $FACTORY_DAILY_USD     [$FACTORY_DAILY_USD, 40]
 ```
+
+**A round's budget is in its spec.** An approved spec may have a `[budget]` (triage proposes one; the operator edits
+it like any part of the spec, before adding `agent-ready`):
+
+```toml
+[budget]
+usd = 100          # this round: its plan, its builds, its fixes and its reviews together
+builder_run = 40   # one builder run at most (also planner_run, fixer_run, reviewer_run)
+```
+
+Nothing else may be in it. Approval covers it: an edit after `agent-ready` lapses the approval, as any edit does. A
+spec asking for more than the allowlist's limits (or a `[budget]` that is not plain numbers) is not built: the
+request gets `needs-human` and a comment saying which limit; lower the spec, or raise the limit in the allowlist,
+which only this user can write. With no `[budget]`, `job_budget_usd` and the roles' default caps (`BUDGET_USD`)
+apply. The PR's table shows the round's budget and what it has spent.
 
 Missing, malformed, too open, or `gh` signed in as someone who is not an operator: nothing runs, and the status
 says so. Any error while checking (GitHub down, a field missing) is a denial too.
@@ -40,8 +59,9 @@ says so. Any error while checking (GitHub down, a field missing) is a denial too
 | Role | Authorized by | Void when |
 | --- | --- | --- |
 | triage | `module-request`, last added by an operator | the label is removed or last added by someone else; the issue edited by a non-operator since |
-| builder | `agent-ready`, last added by an operator after the operator's spec comment was last edited | the same, or the spec edited since; the job's budget is spent |
-| fixer | the factory's own job: its PR's head is a commit the dispatcher pushed, and the build's approval still holds | any other commit on the branch; `agent-ready` removed; `needs-human`; the job's budget is spent. Never a fork, never a PR without a job on this Mac |
+| triage, next round | `next-round`, last added by an operator | as triage |
+| builder | `agent-ready`, last added by an operator after the operator's spec comment was last edited | the same, or the spec edited since; the round's budget is spent; the spec's `[budget]` over the allowlist's limits |
+| fixer | the factory's own job: its PR's head is a commit the dispatcher pushed, and the build's approval still holds | any other commit on the branch; `agent-ready` removed; `needs-human`; the round's budget is spent. Never a fork, never a PR without a job on this Mac |
 | reviewer | as the fixer, or an operator's commit status `factory/authorize-reviewer` on the PR's exact head | a new commit (a status belongs to one commit); the status revoked |
 
 A commit someone else pushes onto a factory branch (or any outside PR) is not authorized until an operator has
@@ -113,6 +133,28 @@ Enforced by the dispatcher, not only asked for in the prompts:
   then CI's on GitHub. A module's own code runs only inside the harness's Docker container (no network; the trees
   read-only; only the output directory writable) or inside fm1-emu.
 
+## Rounds: improving a module on the same request
+
+A request does not end with its first pull request. To change or extend the module, comment on the same issue what
+you want, then add `next-round` (an operator's label, like the others):
+
+1. **Triage drafts round k's spec** from round k-1's approved spec, the comments since it (an outsider's comment
+   after the label is not read), and the module as it stands: the open pull request's head, or `main` once merged.
+   The spec is the whole module after the round, not only what is new, with a `[budget]` for the round. It is posted
+   marked `<!-- factory:spec round=k -->`; `next-round`, `agent-ready` and `agent-building` are taken off.
+2. **The operator approves it** exactly as round 1: edit it if needed, then add `agent-ready`.
+3. **The planner and the builder** start from the module as round k-1 left it:
+   - its pull request still **open**: the round is stacked onto the same branch, a fast-forward, and announced on
+     the same PR (`## Round k`, with its table). The PR's head must be a commit the factory pushed; someone else's
+     commit on it stops the round (`needs-human`) before any agent runs. The PR's `fix-N` labels are cleared: the
+     fixer's two tries start again.
+   - **merged**: a new branch `agent/<dir>-r<k>` from `main` and a new draft PR. A released module's change must
+     raise `version` in `module.cfg`, or the round stops.
+   - closed without merging: `needs-human`.
+4. Each round's commits carry `Factory-Round: k`, its `spec.toml` and `PLAN.md` replace the last round's, and its job
+   is `build-<n>-r<k>` (round 1's stays `build-<n>`). A round's budget is its own: round 1's spending does not count
+   against round 2's.
+
 ## Jobs that survive a crash
 
 - **Approval is bound to a spec.** The builder takes the TOML of the latest spec comment by an operator, and only
@@ -124,8 +166,8 @@ Enforced by the dispatcher, not only asked for in the prompts:
   request (or not pushed by this dispatcher), means `needs-human`; a branch this dispatcher pushed from this spec
   without a PR gets its PR, without a rebuild.
 - **A plan, then attempts.** The planner runs once per approved spec (twice if its first run fails, then
-  `needs-human`), under the build's approval and its budget: a plan costs what it costs out of the request's
-  `job_budget_usd`. The plan is kept in the job, so a crash after it does not pay for it again; a new spec gets a
+  `needs-human`), under the build's approval and its budget: a plan costs what it costs out of the round's
+  budget. The plan is kept in the job, so a crash after it does not pay for it again; a new spec gets a
   new plan. It needs no approval of its own: to stop a build after reading the plan, add `needs-human`. A builder
   attempt that fails leaves its `build/progress.md` and how it ended for the next attempt (two per spec).
 - **Local state** (`~/.fm1-factory/jobs/`) keeps a built and verified commit, so a failure while pushing resumes at
@@ -163,7 +205,8 @@ that raised, the day's ceiling) is shown beside it. `status.json` is written ato
 issue may fail without stopping any work (the error is kept in `status.json`).
 
 **Limits.** Each run: a time limit (`TIMEOUT_S`: triage 15 min, planner 15, reviewer 20, fixer 45, builder 90; the agent is
-killed with its whole process group) and a cost cap (`BUDGET_USD`). Each day: `FACTORY_DAILY_USD` (default $40). A
+killed with its whole process group) and a cost cap (`BUDGET_USD`, or the approved spec's `[budget]`). Each day:
+the allowlist's `daily_usd`, else `FACTORY_DAILY_USD` (default $40). A
 run starts only if its cap still fits under what was spent or reserved today (a run that started without reporting
 its cost counts at its cap). A run that hits its cap, its time limit or the ceiling is shown as such in the status
 and the ledger; a builder that fails twice for one spec stops with `needs-human`.
