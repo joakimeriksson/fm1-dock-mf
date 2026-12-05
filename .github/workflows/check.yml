@@ -111,7 +111,7 @@ jobs:
           else
             names="$(ls -d modules/*/ 2>/dev/null | xargs -rn1 basename | tr '\n' ' ')"
           fi
-          echo "modules: ${names:-(none)} ${DOCK_MODE:+(fm1-dock's)}"
+          echo "modules: ${names:-(none)} ${DOCK_MODE:+(fm1-dock modules)}"
           echo "names=$names" >> "$GITHUB_OUTPUT"
           echo "mode=$DOCK_MODE" >> "$GITHUB_OUTPUT"
 
