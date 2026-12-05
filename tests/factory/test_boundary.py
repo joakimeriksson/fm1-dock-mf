@@ -236,29 +236,45 @@ class ReviewerFromMain(Base):
 
 
 class ReviewerSearch(Base):
-    """finding 5: each repository on its own; a workflow GitHub does not know yet is no run"""
+    """finding 5: a workflow GitHub does not know yet is no run, and an error is shown, not lost"""
 
     def test_a_workflow_not_known_yet(self):
         self.green_pr()
-        self.w.workflows[D] = set()
-        self.w.prs[D][3] = {"number": 3, "title": "hook", "body": "", "state": "OPEN", "head": "module-factory",
-                            "base": "main", "author": {"login": fakes.MAINTAINER}, "labels": set(), "comments": []}
-        fakes.run("git", "-C", self.w.bare[D], "branch", "module-factory", "main")
-        self.assertEqual(factory.check_run(D, "module-factory", "0" * 40), None)
-        self.assertEqual(factory.find_reviewer({}), [(F, self.prs()[0]["number"])])
+        self.w.workflows[F] = set()
+        self.assertIsNone(factory.check_run(F, "agent/tiny", self.w.head(F, "agent/tiny")))
+        self.assertEqual(factory.find_reviewer({}), [])
         self.assertIsNone(factory.read_status().get("problem"))
 
-    def test_one_repository_failing(self):
+    def test_other_errors_are_shown(self):
         self.green_pr()
-        self.w.fail_when(lambda a: a[:2] == ("pr", "list") and D in a, times=99)
-        self.assertEqual(factory.find_reviewer({}), [(F, self.prs()[0]["number"])])
-        self.assertIn(D, factory.read_status()["problem"])
-
-    def test_other_errors_are_not_hidden(self):
-        self.green_pr()
-        self.w.fail_when(lambda a: a[:2] == ("run", "list") and F in a, times=99)
+        self.w.fail_when(lambda a: a[:2] == ("run", "list"), times=99)
         self.assertEqual(factory.find_reviewer({}), [])
         self.assertIn(F, factory.read_status()["problem"])
+
+
+class NeverFm1Dock(Base):
+    """the factory builds here and fm1-dock uses it: it takes no work from fm1-dock and writes nothing there"""
+
+    def test_a_whole_run_never_asks_github_about_fm1_dock(self):
+        self.w.request()
+        self.w.agents["builder"] = builder_writes(GOOD)
+        self.w.agents["reviewer"] = lambda box, p: ({"result": "## Review\nfine", "total_cost_usd": 0.3}, "ok")
+        self.w.prs[D][3] = {"number": 3, "title": "a module", "body": "", "state": "OPEN", "head": "m",
+                            "base": "main", "author": {"login": fakes.MAINTAINER}, "labels": set(), "comments": []}
+        factory.main(["tick"])
+        self.w.ci(F, "agent/tiny", "success")
+        factory.main(["tick"])
+        self.assertTrue(any(factory.REVIEW_MARK.format(self.w.head(F, "agent/tiny")) in c["body"]
+                            for c in self.prs()[0]["comments"]))
+        self.assertEqual([a for a in self.w.log if any(x == D or f"repos/{D}/" in str(x) for x in a)], [])
+        self.assertEqual(self.w.prs[D][3]["comments"], [])
+
+    def test_its_pull_requests_are_refused(self):
+        self.assertIsNone(factory.authorized(factory.authorize_pr, D, 3, "reviewer"))
+        with self.assertRaises(SystemExit):
+            factory.main(["authorize", "3", "--role", "reviewer", "--dock"])
+        with self.assertRaises(SystemExit):
+            factory.main(["run", "reviewer", "3", "--dock"])
 
 
 if __name__ == "__main__":

@@ -47,7 +47,7 @@ def main():
     w.agents["triage"] = lambda box, p: ({"result": f"## Draft spec\n```toml\n{fakes.SPEC_TOML}```\n",
                                           "total_cost_usd": 0.40, "num_turns": 9}, "ok")
     quiet(factory.do_triage, 7, args())
-    step("1. triage drafts a spec on the request (fm1-dock#7)", "triaged" in iss["labels"] and
+    step("1. triage drafts a spec on the request (#7, an issue in the factory)", "triaged" in iss["labels"] and
          any(factory.SPEC_MARK in c["body"] for c in iss["comments"]))
 
     w.advance(minutes=30)

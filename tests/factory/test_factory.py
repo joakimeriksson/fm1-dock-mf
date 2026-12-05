@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakes  # noqa: E402
 from fakes import BUGGY, GOOD, args, builder_writes, factory  # noqa: E402
 
-F, D = factory.FACTORY_REPO, factory.DOCK_REPO
+F, D, R = factory.FACTORY_REPO, factory.DOCK_REPO, factory.FACTORY_REPO
 
 
 class Base(unittest.TestCase):
@@ -47,7 +47,7 @@ class Builder(Base):
         self.assertIn(factory.sha(fakes.SPEC_TOML), spec)            # the approved spec, bound by its hash
         msg = fakes.run("git", "-C", self.w.bare[F], "log", "-1", "--format=%B", "agent/tiny")
         self.assertIn(f"Factory-Spec: {factory.sha(fakes.SPEC_TOML)}", msg)
-        self.assertIn(f"Factory-Request: {D}#7", msg)
+        self.assertIn(f"Factory-Request: {R}#7", msg)
         self.assertIn("agent-building", self.w.dock_issue(7)["labels"])
         self.assertIn(factory.sha(fakes.SPEC_TOML)[:16], prs[0]["body"])
         self.assertEqual(sum(factory.BUILT_MARK.format(prs[0]["number"]) in c["body"]

@@ -1,6 +1,6 @@
 # Role: triage
 
-You turn a request for a new fm1-dock module (an issue on fm1-dock) into a draft spec that the maintainer can approve or correct. You do
+You turn a request for a new fm1-dock module (an issue in the factory, fm1-dock-mf) into a draft spec that the maintainer can approve or correct. You do
 not build anything and you never start work: you write the spec, nothing else.
 
 ## What you get
