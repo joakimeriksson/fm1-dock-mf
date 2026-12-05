@@ -79,7 +79,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683   # v4.2.2
         with:
           repository: ${{ inputs.dock && github.repository || env.DOCK_REPO }}
-          ref: ${{ inputs.dock && '' || inputs.dock_ref || 'main' }}
+          ref: ${{ !inputs.dock && (inputs.dock_ref || 'main') || '' }}   # ('' is false: dock picks the PR's own ref)
           path: dock
           fetch-depth: 0
           persist-credentials: false
@@ -105,11 +105,11 @@ jobs:
           export FM1_DOCK="$GITHUB_WORKSPACE/dock"
           if [ -n "$BASE_REF" ]; then
             # shellcheck disable=SC2086
-            names="$(python3 tools/check_module.py $DOCK_MODE --list-changed "origin/$BASE_REF" | tr '\n' ' ')"
+            names="$(python3 tools/check_module.py $DOCK_MODE --list-changed "origin/$BASE_REF" | xargs)"
           elif [ -n "$INPUT_MODULES" ]; then
-            names="$INPUT_MODULES"
+            names="$(echo $INPUT_MODULES)"
           else
-            names="$(ls -d modules/*/ 2>/dev/null | xargs -rn1 basename | tr '\n' ' ')"
+            names="$(ls -d modules/*/ 2>/dev/null | xargs -rn1 basename | xargs)"
           fi
           echo "modules: ${names:-(none)} ${DOCK_MODE:+(fm1-dock modules)}"
           echo "names=$names" >> "$GITHUB_OUTPUT"
