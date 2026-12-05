@@ -51,42 +51,45 @@ def main():
          any(factory.SPEC_MARK in c["body"] for c in iss["comments"]))
 
     w.advance(minutes=30)
-    iss["labels"].add("agent-ready")
-    iss["events"].append({"event": "labeled", "label": {"name": "agent-ready"}, "actor": {"login": fakes.MAINTAINER},
-                          "created_at": w.iso()})
-    step("2. the maintainer approves it (agent-ready, after the spec's last edit)", True)
+    w.label(7, "agent-ready", "mallory")                    # someone who is not an operator
+    quiet(factory.do_builder, 7, args())
+    step("2. agent-ready added by someone who is not an operator starts nothing", len(w.agent_calls) == 1)
+    w.label(7, "agent-ready", "mallory", remove=True)
+    w.label(7, "agent-ready", fakes.MAINTAINER)
+    step("3. the operator approves it (agent-ready, after the spec's last edit)",
+         bool(factory.authorized(factory.authorize_build, 7)))
 
     w.agents["builder"] = builder_writes(BUGGY, cost=1.40)
     w.fail_when(lambda a: a[:2] == ("pr", "create"))
     out = quiet(factory.do_builder, 7, args())
-    step("3. the builder builds; the trusted check fails it; the push lands, then the dispatcher crashes before "
+    step("4. the builder builds; the trusted check fails it; the push lands, then the dispatcher crashes before "
          "the PR", out.startswith("crashed") and w.head(F, "agent/tiny") and not w.factory_prs())
     out = quiet(factory.do_builder, 7, args())
     prs = list(w.factory_prs().values())
-    step("4. restarted: the branch is reconciled (built from this spec) and the PR opened, without a rebuild",
+    step("5. restarted: the branch is reconciled (built from this spec) and the PR opened, without a rebuild",
          len(prs) == 1 and len(w.agent_calls) == 2, f"{F}#{prs[0]['number']}, agent runs so far: "
          f"{len(w.agent_calls)} (triage, builder)")
     n = prs[0]["number"]
-    step("5. CI is red on the PR's commit", w.ci(F, "agent/tiny") == "failure")
+    step("6. CI is red on the PR's commit", w.ci(F, "agent/tiny") == "failure")
 
     w.agents["fixer"] = builder_writes(GOOD, cost=0.90, result="The tuning was a semitone sharp; 440 Hz now.")
     sha_red = w.head(F, "agent/tiny")
     quiet(factory.do_fixer, n, args())
     sha_fix = w.head(F, "agent/tiny")
-    step("6. the fixer (claimed fix-1 first) repairs it; a fast-forward push",
+    step("7. the fixer (claimed fix-1 first) repairs it; a fast-forward push",
          "fix-1" in w.factory_prs()[n]["labels"] and sha_fix != sha_red,
          f"{sha_red[:7]} -> {sha_fix[:7]}")
-    step("7. CI is green on the repaired commit", w.ci(F, "agent/tiny") == "success")
+    step("8. CI is green on the repaired commit", w.ci(F, "agent/tiny") == "success")
 
     w.agents["reviewer"] = lambda box, p: ({"result": "## Review\nNo findings.", "total_cost_usd": 0.3}, "ok")
     quiet(factory.do_reviewer, factory.find_reviewer({})[0], args())
-    step("8. the reviewer reads that exact commit", any(factory.REVIEW_MARK.format(sha_fix) in c["body"]
+    step("9. the reviewer reads that exact commit", any(factory.REVIEW_MARK.format(sha_fix) in c["body"]
                                                         for c in w.factory_prs()[n]["comments"]))
 
     quiet(factory.do_accept, n, args(listened=True, note="in tune, no clicks"))
-    step("9. the maintainer listens and records it on that commit (factory/listened)",
-         w.statuses.get(sha_fix) == {"factory/listened": "success"})
-    step("10. not played on an FM-1: factory/hardware stays unset", "factory/hardware" not in w.statuses.get(sha_fix, {}))
+    step("10. the maintainer listens and records it on that commit (factory/listened)",
+         w.status_of(sha_fix) == {"factory/listened": "success"})
+    step("11. not played on an FM-1: factory/hardware stays unset", "factory/hardware" not in w.status_of(sha_fix))
 
     msg = fakes.run("git", "-C", w.bare[F], "log", "--format=%h %s%n%(trailers:only)", "main..agent/tiny")
     print("\nThe branch, with what binds it to the request and the spec:\n" +

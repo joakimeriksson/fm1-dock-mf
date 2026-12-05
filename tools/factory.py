@@ -12,7 +12,14 @@ posts comments and sets labels. agents/README.md is the operating manual; this d
                                                        fixer: the factory's PR N; reviewer: --dock for fm1-dock's)
   tools/factory.py run builder 0 --spec F --dry-run    the builder on a local spec file (a trial; never published)
   tools/factory.py accept N --listened|--hardware [--note T]   the maintainer's verdict on PR N's head commit
+  tools/factory.py authorize | revoke N --role reviewer|fixer [--dock] [--budget USD]
+                                                       an operator's grant on PR N's current head commit
   tools/factory.py labels | ledger | jobs
+
+Authorization, deny by default: no agent starts unless an operator (OPERATORS_FILE, outside every worktree)
+authorized it, as GitHub records it (who added a label, wrote a comment, set a commit status), bound to the
+repository, the issue or PR, the role, the approved spec or commit, and a budget. Checked when work is found and
+again just before the agent starts; any failure to verify denies. agents/README.md, Authorization.
 
 Two repositories: requests are issues on fm1-dock (DOCK_REPO); modules are built here (FACTORY_REPO).
 
@@ -32,7 +39,7 @@ Jobs resume: before working on a request, the request, the branch agent/<dir> an
 (an open PR: nothing to do; a branch built from this spec without a PR: open the PR; a branch from another spec, or
 a closed PR: needs-human). Local state (~/.fm1-factory/jobs/) keeps a built, verified commit across a crash, so a
 failure while pushing or opening the PR does not rebuild. Pushes are plain (a fast-forward or a new branch), so they
-never overwrite work. Approval binds to the spec: agent-ready must be added by the maintainer after the spec
+never overwrite work. Approval binds to the spec: agent-ready must be added by an operator after the spec
 comment's last edit, and the spec's SHA-256 is recorded in spec.toml, the commit trailers and the PR. Attempts are
 counted before an agent runs (fixer: the fix-N label first), so a crash still counts.
 
@@ -96,7 +103,7 @@ AGENT_ENV = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "T
 LABELS = {                                              # (d: fm1-dock's issues, f: the factory's PRs)
     "module-request": ("1d76db", "a request for a new module: the triage agent drafts its spec", "d"),
     "triaged": ("c5def5", "the triage agent posted a draft spec", "d"),
-    "agent-ready": ("0e8a16", "the maintainer approved the spec: the builder agent may start", "d"),
+    "agent-ready": ("0e8a16", "an operator approved the spec: the builder agent may start", "d"),
     "agent-building": ("fbca04", "the builder agent has a pull request open for it in fm1-dock-mf", "d"),
     "fix-1": ("f9d0c4", "the fixer agent ran once", "f"),
     "fix-2": ("f9d0c4", "the fixer agent ran twice", "f"),
@@ -612,17 +619,14 @@ def trailers_of(repo_dir, sha):
 
 # ---- GitHub reads
 
-def maintainer():
-    return os.environ.get("FACTORY_MAINTAINER") or S.gh("api", "user", "-q", ".login").strip()
-
-
 def issue(n):
     return ghj("issue", "view", str(n), "-R", DOCK_REPO, "--json", "number,title,body,labels,comments,state,author")
 
 
 def pr(repo, n):
     return ghj("pr", "view", str(n), "-R", repo, "--json",
-               "number,title,body,labels,headRefName,headRefOid,baseRefName,files,comments,isDraft,state,author")
+               "number,title,body,labels,headRefName,headRefOid,baseRefName,files,comments,isDraft,state,author,"
+               "isCrossRepository,headRepositoryOwner")
 
 
 def labels_of(item):
@@ -691,9 +695,20 @@ def stop(repo, kind, n, a, why, key):
 
 # ---- an agent run
 
-def agent(role, data, sandbox, item, dock):
+def agent(role, data, sandbox, item, dock, recheck):
     """run role's agent in sandbox (fm1-dock's tree at dock, read-only): (text, entry); entry['outcome'] is ok,
-    error, timeout or budget"""
+    error, timeout, budget or denied. recheck() -> grant is asked immediately before the agent starts: a denial (or
+    any failure to verify) and nothing runs; the run's cap is the smaller of the role's and what the grant has left"""
+    try:
+        g = recheck()
+    except Exception as e:                          # noqa: BLE001: fail closed
+        why = str(e) if isinstance(e, Denied) else f"could not verify authorization ({type(e).__name__}: {e})"
+        ledger({"phase": "denied", "run": f"denied-{role}-{item}", "role": role, "item": item, "why": why[:300]})
+        print(f"  denied just before the run: {why}")
+        return "", {"outcome": "denied", "why": why}
+    cap = round(min(BUDGET_USD[role], g["budget"]), 2)
+    if cap <= 0:
+        return "", {"outcome": "denied", "why": "the grant's budget is spent"}
     trusted = f"{sys.executable} {FACTORY}/tools"
     tools = ["Read", "Grep", "Glob"]
     if role in ("builder", "fixer"):
@@ -708,7 +723,8 @@ def agent(role, data, sandbox, item, dock):
     env.update(FM1_DOCK=str(dock), FM1_FACTORY_ROLE=role, HBSIM_DOCKER="1")
     run_id = f"{S.now():%Y%m%d%H%M%S}-{role}-{item}"
     what = f"{role} on {item}"
-    ledger({"phase": "start", "run": run_id, "role": role, "item": item, "cap_usd": BUDGET_USD[role]})
+    ledger({"phase": "start", "run": run_id, "role": role, "item": item, "cap_usd": cap, "grant": g["key"],
+            "authorized_by": g["by"], "content": g["content"]})
     update_status(working={"what": what, "since": stamp(), "heartbeat": S.now().isoformat(), "pid": os.getpid()})
     publish_status()
     S.notify(f"{role} started", item)
@@ -724,7 +740,7 @@ def agent(role, data, sandbox, item, dock):
 
     out, how = {}, "ok"
     try:
-        out, how = S.claude(role, prompt, sandbox, env, tools, dock, BUDGET_USD[role], TIMEOUT_S[role], heartbeat)
+        out, how = S.claude(role, prompt, sandbox, env, tools, dock, cap, TIMEOUT_S[role], heartbeat)
     except Exception as e:                              # noqa: BLE001: recorded, then raised again below
         out = {"is_error": True, "subtype": f"{type(e).__name__}: {e}"}
         how = "crash"
@@ -733,14 +749,15 @@ def agent(role, data, sandbox, item, dock):
         sub = out.get("subtype") or ""
         outcome = ("timeout" if how == "timeout" else "budget" if "budget" in sub else
                    "error" if out.get("is_error") or how != "ok" else "ok")
-        entry = {"phase": "end", "run": run_id, "role": role, "item": item, "cost_usd": out.get("total_cost_usd"),
+        entry = {"phase": "end", "run": run_id, "role": role, "item": item, "grant": g["key"],
+                 "cost_usd": out.get("total_cost_usd"),
                  "turns": out.get("num_turns"), "outcome": outcome, "subtype": sub[:200],
                  "secs": (out.get("duration_ms") or 0) / 1e3}
         ledger(entry)
         (HOME / "logs").mkdir(parents=True, exist_ok=True)
         (HOME / "logs" / f"{run_id}.json").write_text(json.dumps(out, indent=2))
         why = {"timeout": f"stopped after {TIMEOUT_S[role] // 60} min", "budget":
-               f"its ${BUDGET_USD[role]:.0f} cap was used up", "error": f"error: {sub[:120]}", "ok": "done"}[outcome]
+               f"its ${cap:.2f} cap was used up", "error": f"error: {sub[:120]}", "ok": "done"}[outcome]
         update_status(working=None, last_run={"what": what, "outcome": why, "at": stamp()},
                       **({"problem": f"{what}: {why} ({stamp()})"} if outcome != "ok" else {}))
         publish_status()
@@ -777,22 +794,234 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def approval(n, who):
-    """the spec the maintainer approved for issue n: {toml, data, sha, origin}. Approval is agent-ready added by the
-    maintainer after the spec comment was last edited; otherwise Stop"""
-    specs = [c for c in comments_api(n) if SPEC_MARK in c["body"] and c["user"]["login"] == who]
+def approval(n, pol, ev):
+    """the spec an operator approved for issue n: {toml, data, sha, origin}. ev: the operator's agent-ready event;
+    the spec is the latest spec comment written by an operator, and the event must be after its last edit"""
+    specs = [c for c in comments_api(n) if SPEC_MARK in c["body"] and c["user"]["login"] in pol["operators"]]
     if not specs:
-        raise Stop(f"no spec comment (marked {SPEC_MARK}) by the maintainer, {who}")
+        raise Denied(f"no spec comment (marked {SPEC_MARK}) written by an operator")
     c = specs[-1]
-    ev = [e for e in label_events(n, "agent-ready") if e["actor"]["login"] == who]
-    if not ev:
-        raise Stop(f"agent-ready was not added by the maintainer ({who})")
-    if ev[-1]["created_at"] < c["updated_at"]:
-        raise Stop(f"the spec was edited ({c['updated_at']}) after agent-ready was added ({ev[-1]['created_at']}): "
-                   "remove and add agent-ready again to approve the spec as it is now")
-    toml, data = spec_block(c["body"])
+    if ev["created_at"] < c["updated_at"]:
+        raise Denied(f"the spec was edited ({c['updated_at']}) after agent-ready was added ({ev['created_at']}): "
+                     "an operator removes and adds agent-ready again to approve the spec as it is now")
+    try:
+        toml, data = spec_block(c["body"])
+    except Stop as e:
+        raise Denied(str(e))
     return {"toml": toml, "data": data, "sha": sha(toml), "dir": data["module"]["dir"],
-            "origin": f"{DOCK_REPO}#{n}, comment {c['id']} (edited {c['updated_at']}), agent-ready {ev[-1]['created_at']}"}
+            "origin": f"{DOCK_REPO}#{n}, comment {c['id']} (edited {c['updated_at']}), agent-ready by "
+                      f"{ev['actor']['login']} {ev['created_at']}"}
+
+
+# ---- authorization: deny by default. Paid work needs an operator (the allowlist), proved by GitHub's own record of
+# who did what (label events, comment authors, commit status creators), bound to the repository, the issue or pull
+# request, the role, the approved content or commit, and a budget. Checked when work is found and again just before
+# an agent starts; any doubt (no allowlist, an API error, a field missing) denies.
+
+class Denied(Exception):
+    """no valid authorization: no agent runs (the reason in str)"""
+
+
+OPERATORS_FILE = Path(os.environ.get("FACTORY_OPERATORS",
+                                     Path.home() / ".config" / "fm1-factory" / "operators.toml"))
+LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+AUTH = "factory/authorize-{}"                   # an operator's commit status: this role may run on this commit
+
+
+def policy():
+    """the operator allowlist (OPERATORS_FILE, outside every worktree and sandbox): {operators, repos, job_usd}"""
+    f = OPERATORS_FILE
+    try:
+        st = os.lstat(f)
+    except FileNotFoundError:
+        raise Denied(f"no operator allowlist at {f}: nothing is authorized (agents/README.md, Authorization)")
+    if not stat.S_ISREG(st.st_mode):
+        raise Denied(f"{f} is not a regular file")
+    if st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise Denied(f"{f} must belong to this user and be writable by it alone")
+    try:
+        d = tomllib.loads(f.read_text())
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        raise Denied(f"{f} does not parse: {e}")
+    ops, repos, usd = d.get("operators"), d.get("repos"), d.get("job_budget_usd")
+    if not isinstance(ops, list) or not ops or not all(isinstance(o, str) and LOGIN.match(o) for o in ops):
+        raise Denied(f"{f}: operators must be a list of GitHub logins")
+    if not isinstance(repos, list) or not all(isinstance(r, str) for r in repos):
+        raise Denied(f"{f}: repos must be a list of owner/name")
+    if not isinstance(usd, (int, float)) or usd <= 0:
+        raise Denied(f"{f}: job_budget_usd must be a positive number")
+    return {"operators": set(ops), "repos": set(repos), "job_usd": float(usd)}
+
+
+def acting(pol):
+    """the gh login this dispatcher acts as: it must be an operator (it posts and pushes in their name)"""
+    login = S.gh("api", "user", "-q", ".login").strip()
+    if login not in pol["operators"]:
+        raise Denied(f"gh is signed in as {login or '(nobody)'}, not an operator")
+    return login
+
+
+def need_repo(repo, pol):
+    if repo not in pol["repos"]:
+        raise Denied(f"{repo} is not in the allowlist's repos")
+
+
+def label_event(repo, n, name):
+    """the last labeled/unlabeled event of label name on issue n, if it is a 'labeled' (the label is on)"""
+    ev = ghj("api", f"repos/{repo}/issues/{n}/events", "--paginate")
+    if not isinstance(ev, list):
+        raise Denied(f"no events for {repo}#{n}")
+    ev = [e for e in ev if e.get("event") in ("labeled", "unlabeled") and (e.get("label") or {}).get("name") == name]
+    return ev[-1] if ev and ev[-1]["event"] == "labeled" else None
+
+
+def issue_edit(repo, n):
+    """(lastEditedAt, editor login) of issue n's title or body, or (None, None) if never edited"""
+    owner, name = repo.split("/")
+    q = ("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n)"
+         "{lastEditedAt editor{login}}}}")
+    d = ghj("api", "graphql", "-f", f"query={q}", "-F", f"o={owner}", "-F", f"r={name}", "-F", f"n={n}")
+    i = d["data"]["repository"]["issue"]
+    return i.get("lastEditedAt"), (i.get("editor") or {}).get("login")
+
+
+def grant(repo, kind, n, role, content, budget, by, at, key=None):
+    return {"key": key or f"{repo}#{n}:{role}:{content[:12]}", "repo": repo, "kind": kind, "number": n,
+            "role": role, "content": content, "budget": round(budget, 2), "by": by, "at": at}
+
+
+def grant_spent(key):
+    rows = [r for r in ledger_rows() if r.get("grant") == key]
+    ended = {r["run"] for r in rows if r.get("phase") == "end"}
+    return sum((r.get("cost_usd") or 0) for r in rows if r.get("phase") == "end") + \
+        sum(r.get("cap_usd", 0) for r in rows if r.get("phase") == "start" and r["run"] not in ended)
+
+
+def authorize_issue(n, label, role, budget):
+    """an fm1-dock issue's authorization: label on it now, last added by an operator, the issue not edited by anyone
+    else since, not stopped"""
+    pol = policy()
+    need_repo(DOCK_REPO, pol)
+    acting(pol)
+    it = issue(n)
+    if (it or {}).get("state") != "OPEN":
+        raise Denied(f"{DOCK_REPO}#{n} is not open")
+    labs = labels_of(it)
+    if "needs-human" in labs:
+        raise Denied(f"{DOCK_REPO}#{n} is labelled needs-human")
+    if label not in labs:
+        raise Denied(f"{DOCK_REPO}#{n} has no {label} label")
+    ev = label_event(DOCK_REPO, n, label)
+    if not ev or (ev.get("actor") or {}).get("login") not in pol["operators"]:
+        raise Denied(f"{label} on {DOCK_REPO}#{n} was not added by an operator")
+    at, editor = issue_edit(DOCK_REPO, n)
+    if at and at > ev["created_at"] and editor not in pol["operators"]:
+        raise Denied(f"{DOCK_REPO}#{n} was edited by {editor} after an operator added {label}: an operator adds it "
+                     "again to approve it as it is now")
+    return pol, ev, grant(DOCK_REPO, "issue", n, role, f"{label}@{ev['created_at']}", budget,
+                          ev["actor"]["login"], ev["created_at"])
+
+
+def authorize_triage(n):
+    return authorize_issue(n, "module-request", "triage", BUDGET_USD["triage"])[2]
+
+
+def triage_input(n):
+    """what the triage agent reads: the issue as an operator approved it, its comments up to that moment, and later
+    comments by operators only (a comment added since is not part of what was approved)"""
+    pol, ev, _ = authorize_issue(n, "module-request", "triage", 0)
+    it = issue(n)
+    cs = [c for c in comments_api(n) if c["created_at"] < ev["created_at"] or c["user"]["login"] in pol["operators"]]
+    return it, cs, pol["operators"]
+
+
+def authorize_build(n):
+    """(grant, approved spec): agent-ready by an operator after the operator's spec comment's last edit; the job's
+    budget (the allowlist's job_budget_usd) covers the build, its fixes and its reviews"""
+    pol, ev, _ = authorize_issue(n, "agent-ready", "builder", 0)
+    ap = approval(n, pol, ev)
+    key = f"{DOCK_REPO}#{n}:build:{ap['sha'][:12]}"
+    return grant(DOCK_REPO, "issue", n, "builder", ap["sha"], pol["job_usd"] - grant_spent(key),
+                 ev["actor"]["login"], ev["created_at"], key=key), ap
+
+
+def job_for_pr(repo, n):
+    """the factory's own build job whose pull request is repo#n (local record), or None"""
+    if repo != FACTORY_REPO:
+        return None
+    for f in sorted((HOME / "jobs").glob("build-*.json")):
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if d.get("pr") == n:
+            return Job(f.stem)
+    return None
+
+
+def status_grant(repo, sha0, role, pol):
+    """an operator's commit status AUTH.format(role) on sha0, the latest of that context: (login, budget), or None"""
+    sts = ghj("api", f"repos/{repo}/commits/{sha0}/statuses")
+    if not isinstance(sts, list):
+        raise Denied(f"no statuses for {sha0[:7]}")
+    sts = [x for x in sts if x.get("context") == AUTH.format(role)]
+    if not sts:
+        return None
+    last = max(sts, key=lambda x: (x.get("created_at") or "", x.get("id") or 0))
+    by = (last.get("creator") or {}).get("login")
+    if last.get("state") != "success":
+        return None                                 # revoked
+    if by not in pol["operators"]:
+        raise Denied(f"the latest {AUTH.format(role)} on {sha0[:7]} was set by {by}, not an operator")
+    m = re.search(r"budget \$([0-9.]+)", last.get("description") or "")
+    return by, min(float(m[1]) if m else BUDGET_USD[role], pol["job_usd"]), last.get("created_at") or ""
+
+
+def authorize_pr(repo, n, role):
+    """a pull request's authorization for role at its current head. A factory job's own PR: its head is a commit the
+    factory pushed, its build's approval stands, its budget is not spent. Any other: an operator's commit status on
+    that exact head (tools/factory.py authorize). The fixer works on factory jobs only, never on a fork"""
+    pol = policy()
+    need_repo(repo, pol)
+    acting(pol)
+    p = pr(repo, n)
+    if (p or {}).get("state") != "OPEN":
+        raise Denied(f"{repo}#{n} is not open")
+    if "needs-human" in labels_of(p):
+        raise Denied(f"{repo}#{n} is labelled needs-human")
+    sha0 = p["headRefOid"]
+    owner = repo.split("/")[0]
+    own_branch = p.get("isCrossRepository") is False and (p.get("headRepositoryOwner") or {}).get("login") == owner
+    job = job_for_pr(repo, n)
+    is_job = bool(job and own_branch and p["headRefName"] == job.get("branch"))
+    if is_job and sha0 in job.get("pushed", []):
+        g, ap = authorize_build(job.get("request"))
+        if ap["sha"] != job.get("spec"):
+            raise Denied(f"the request's approved spec changed since {repo}#{n} was built: an operator decides")
+        if g["budget"] < BUDGET_USD[role]:
+            raise Denied(f"the job's budget is spent: ${pol['job_usd'] - g['budget']:.2f} of ${pol['job_usd']:.2f}")
+        return dict(g, role=role, content=sha0)
+    if role == "fixer" and not is_job:
+        raise Denied(f"{repo}#{n} is not one of the factory's own jobs (a fork, another branch, or no local record): "
+                     "the fixer works on those only")
+    sg = status_grant(repo, sha0, role, pol)
+    if not sg:
+        raise Denied(f"no operator authorization for {role} on {repo}#{n} at {sha0[:7]}" +
+                     (" (commits since the factory's last push)" if is_job else "") +
+                     f": tools/factory.py authorize {n} --role {role}" + (" --dock" if repo == DOCK_REPO else ""))
+    key = f"{repo}#{n}:{role}:{sha0[:12]}"
+    return grant(repo, "pr", n, role, sha0, sg[1] - grant_spent(key), sg[0], sg[2], key=key)
+
+
+def authorized(fn, *a):
+    """fn(*a), or None when it denies or fails (fail closed); the reason printed"""
+    try:
+        return fn(*a)
+    except Denied as e:
+        print(f"  denied: {e}")
+    except Exception as e:                          # noqa: BLE001: verification that fails is a denial
+        print(f"  denied: could not verify authorization ({type(e).__name__}: {str(e)[:160]})")
+    return None
 
 
 # ---- the roles: find work (find_*), do one item (do_*)
@@ -800,21 +1029,24 @@ def approval(n, who):
 def find_triage(st):
     items = ghj("issue", "list", "-R", DOCK_REPO, "--state", "open", "--label", "module-request", "-L", "50",
                 "--json", "number,labels") or []
-    return [i["number"] for i in items if not {"triaged", "agent-ready", "needs-human"} & labels_of(i)]
+    return [i["number"] for i in items if not {"triaged", "agent-ready", "needs-human"} & labels_of(i)
+            and authorized(authorize_triage, i["number"])]
 
 
 def do_triage(n, a):
-    it = issue(n)
-    who = maintainer()
-    if any(SPEC_MARK in c["body"] and c["author"]["login"] == who for c in it["comments"]):
+    got = authorized(triage_input, n)
+    if not got:
+        return
+    it, cs, ops = got
+    if any(SPEC_MARK in c["body"] and c["user"]["login"] in ops for c in cs):
         label(DOCK_REPO, "issue", n, a, add=["triaged"])         # posted before a crash: only the label was missing
         return
     data = fence("issue", f"{DOCK_REPO}#{it['number']}: {it['title']}\n\n{it['body']}\n\n" + "\n\n".join(
-        f"--- comment by {c['author']['login']}:\n{c['body']}" for c in it["comments"]))
+        f"--- comment by {c['user']['login']}:\n{c['body']}" for c in cs))
     dock = dock_tree()
     box = HOME / "sandbox" / f"triage-{n}"
     export(clone(FACTORY_REPO), "origin/main", box)
-    text, entry = agent("triage", data, box, f"issue-{n}", dock)
+    text, entry = agent("triage", data, box, f"issue-{n}", dock, lambda: authorize_triage(n))
     if entry["outcome"] != "ok" or "## Draft spec" not in text:
         print(f"  triage #{n}: no spec came back ({entry['outcome']})")
         return
@@ -825,8 +1057,8 @@ def do_triage(n, a):
         return
     say(DOCK_REPO, "issue", n, f"{SPEC_MARK}\n{text}\n\n---\n*Drafted by the triage agent of the module factory "
         f"({FACTORY_REPO}). To approve it as it stands, add `agent-ready`. To change it, edit this comment first: the "
-        "builder builds the TOML of the latest of these comments by the maintainer, and only if `agent-ready` was "
-        "added after its last edit.*", a)
+        "builder builds the TOML of the latest of these comments by an operator, and only if an operator added "
+        "`agent-ready` after its last edit.*", a)
     label(DOCK_REPO, "issue", n, a, add=["triaged"])
 
 
@@ -835,7 +1067,8 @@ def find_builder(st):
         return []
     items = ghj("issue", "list", "-R", DOCK_REPO, "--state", "open", "--label", "agent-ready", "-L", "20",
                 "--json", "number,labels") or []
-    return [i["number"] for i in items if not {"agent-building", "needs-human"} & labels_of(i)][:1]
+    return [i["number"] for i in items if not {"agent-building", "needs-human"} & labels_of(i)
+            and authorized(authorize_build, i["number"])][:1]
 
 
 def pr_body(text, n, ap, verdict):
@@ -865,9 +1098,11 @@ def reconcile_build(n, ap, a):
     if not rsha:
         return None
     t = trailers_of(clone(FACTORY_REPO), rsha)
-    if t.get("Factory-Spec") != ap["sha"] or t.get("Factory-Request") != f"{DOCK_REPO}#{n}":
-        raise Stop(f"branch {branch} exists at {rsha[:7]} but was not built from this spec for this request")
     job = Job(f"build-{n}")
+    if t.get("Factory-Spec") != ap["sha"] or t.get("Factory-Request") != f"{DOCK_REPO}#{n}" or \
+            rsha not in job.get("pushed", []):
+        raise Stop(f"branch {branch} exists at {rsha[:7]} but is not this factory's build of this spec for this "
+                   "request")
     open_pr(n, ap, branch, job.get("body", ""), job.get("verdict", "not recorded (the push was found, not made "
                                                                         "by this run)"), a)
     return "opened"
@@ -889,19 +1124,35 @@ def open_pr(n, ap, branch, text, verdict, a):
     Job(f"build-{n}").set(phase="done")
 
 
+def operator_here():
+    """a local trial's authorization: the allowlist, and gh signed in as an operator on this Mac"""
+    pol = policy()
+    return pol, acting(pol)
+
+
 def do_builder(n, a):
-    who = maintainer()
     if a.spec:                                          # a local trial: never published
         if not a.dry_run:
             raise SystemExit("factory: --spec only with --dry-run")
+        who = authorized(operator_here)
+        if not who:
+            return
         toml, data = spec_block(Path(a.spec).read_text())
         ap = {"toml": toml, "data": data, "sha": sha(toml), "dir": data["module"]["dir"], "origin": f"file {a.spec}"}
+
+        def recheck():
+            return grant("local", "file", 0, "builder", ap["sha"], BUDGET_USD["builder"], operator_here()[1], stamp())
     else:
-        try:
-            ap = approval(n, who)
-        except Stop as e:
-            print(f"  builder #{n}: {e}: not starting")
+        res = authorized(authorize_build, n)
+        if not res:
             return
+        g, ap = res
+
+        def recheck():
+            g2, ap2 = authorize_build(n)
+            if ap2["sha"] != ap["sha"]:
+                raise Denied("the approved spec changed since this build was planned")
+            return g2
     d, branch = ap["dir"], f"agent/{ap['dir']}"
     job = Job(f"build-{n}" if not a.spec else f"trial-{d}")
     try:
@@ -920,7 +1171,8 @@ def do_builder(n, a):
                 update_status(problem=why)
                 print(f"  builder #{n}: {why}")
                 return
-            job.set(spec=ap["sha"], dir=d, attempts=job.get("attempts", 0) + 1, phase="building")
+            job.set(spec=ap["sha"], dir=d, attempts=job.get("attempts", 0) + 1, phase="building", request=n,
+                    branch=branch, repo=FACTORY_REPO)
             base = clone(FACTORY_REPO)
             wt = worktree(FACTORY_REPO, f"build-{d}", f"origin/{a.base}", branch)
             if (wt / "modules" / d).exists():
@@ -937,7 +1189,7 @@ def do_builder(n, a):
             before = export(wt, spec_sha, box)
             text, entry = agent("builder", fence("spec", ap["toml"]) + f"\nRequest: {DOCK_REPO}#{n}\nDirectory: "
                                 f"modules/{d}/ (spec.toml is there, as approved: do not change it)\n", box,
-                                f"issue-{n}", dock)
+                                f"issue-{n}", dock, recheck)
             if entry["outcome"] != "ok":
                 job.set(phase="failed", why=entry["outcome"])
                 print(f"  builder #{n}: the run ended: {entry['outcome']} (attempt {job.get('attempts')} of "
@@ -963,6 +1215,8 @@ def do_builder(n, a):
             print(f"  (dry run) git push origin {branch} (a new branch, no force); open the draft PR\n" +
                   "\n".join("    | " + ln for ln in pr_body(job.get("body"), n, ap, verdict).splitlines()))
             return
+        head = git("rev-parse", "HEAD", cwd=wt).strip()
+        job.set(pushed=sorted(set(job.get("pushed", [])) | {head}))       # recorded before: what the factory pushed
         git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt)      # a new branch: refused if it exists
         job.set(phase="pushed")
         open_pr(n, ap, branch, job.get("body"), verdict, a)
@@ -976,17 +1230,26 @@ def do_builder(n, a):
 def find_fixer(st):
     out = []
     for p in st["agent_prs"]:
-        if "needs-human" in labels_of(p):
+        if "needs-human" in labels_of(p) or not job_for_pr(FACTORY_REPO, p["number"]):
             continue
         run = check_run(FACTORY_REPO, p["headRefName"], p["headRefOid"])
-        if run and run[0] == "completed" and run[1] == "failure":
+        if run and run[0] == "completed" and run[1] == "failure" and \
+                authorized(authorize_pr, FACTORY_REPO, p["number"], "fixer"):
             out.append(p["number"])
     return out[:1]
 
 
 def do_fixer(n, a):
+    if not authorized(authorize_pr, FACTORY_REPO, n, "fixer"):
+        return
     p = pr(FACTORY_REPO, n)
     sha0, branch = p["headRefOid"], p["headRefName"]
+
+    def recheck():
+        g = authorize_pr(FACTORY_REPO, n, "fixer")
+        if g["content"] != sha0:
+            raise Denied(f"{FACTORY_REPO}#{n} moved from {sha0[:7]} to {g['content'][:7]}")
+        return g
     d = branch.split("/", 1)[1]
     job = Job(f"fix-{n}-{sha0[:12]}")
     if job.get("phase") == "pushed":
@@ -1021,12 +1284,12 @@ def do_fixer(n, a):
         dock = dock_tree()
         box = HOME / "sandbox" / f"fix-{d}"
         before = export(wt, sha0, box)
-        who = maintainer()
-        comments = "\n\n".join(f"--- {c['author']['login']}{' (maintainer)' if c['author']['login'] == who else ''}:\n"
-                               f"{c['body']}" for c in p["comments"])
+        ops = policy()["operators"]
+        comments = "\n\n".join(f"--- {c['author']['login']} (operator):\n{c['body']}"
+                               for c in p["comments"] if c["author"]["login"] in ops)    # others' are not input
         text, entry = agent("fixer", fence("report", report or "(no FAIL lines in the CI log: run the check)") +
                             fence("spec", spec_text or "") + fence("comments", comments) +
-                            f"\nDirectory: modules/{d}/\n", box, f"pr-{n}", dock)
+                            f"\nDirectory: modules/{d}/\n", box, f"pr-{n}", dock, recheck)
         if entry["outcome"] != "ok":
             job.set(phase="failed", why=entry["outcome"])
             return
@@ -1056,6 +1319,9 @@ def publish_fix(n, a, job, wt, branch, sha0, d):
     if a.dry_run:
         print(f"  (dry run) git push origin {c[:7]}:{branch} (a fast-forward of {sha0[:7]})")
         return
+    build = job_for_pr(FACTORY_REPO, n)
+    if build:
+        build.set(pushed=sorted(set(build.get("pushed", [])) | {c}))         # recorded before: the factory's commit
     git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt)          # fast-forward only: never overwrites
     job.set(phase="pushed")
     say(FACTORY_REPO, "pr", n, (job.get("body") or "The fixer agent gave no account.") + f"\n\n---\n*Fixer run "
@@ -1074,14 +1340,23 @@ def find_reviewer(st):
             if any(REVIEW_MARK.format(p["headRefOid"]) in c["body"] for c in p.get("comments", [])):
                 continue
             run = check_run(repo, p["headRefName"], p["headRefOid"])
-            if run and run[0] == "completed" and run[1] == "success":
+            if run and run[0] == "completed" and run[1] == "success" and \
+                    authorized(authorize_pr, repo, p["number"], "reviewer"):
                 out.append((repo, p["number"]))
     return out[:1]
 
 
 def do_reviewer(item, a):
     repo, n = item
+    if not authorized(authorize_pr, repo, n, "reviewer"):
+        return
     p = pr(repo, n)
+
+    def recheck():
+        g = authorize_pr(repo, n, "reviewer")
+        if g["content"] != p["headRefOid"]:
+            raise Denied(f"{repo}#{n} moved from {p['headRefOid'][:7]} to {g['content'][:7]}")
+        return g
     sha0 = fetch_pr(repo, n)
     if sha0 != p["headRefOid"]:
         return                                          # moved since it was read: next tick
@@ -1104,7 +1379,7 @@ def do_reviewer(item, a):
                     for d in dirs if (box / "modules" / d / "spec.toml").is_file())
     text, entry = agent("reviewer", f"Pull request: {repo}#{n} at {sha0}; its tree is the working directory.\n\n"
                         + fence("description", f"#{n}: {p['title']}\n\n{p['body']}") + fence("diff", diff) + specs,
-                        box, f"{repo.split('/')[1]}-pr-{n}", dock_tree())
+                        box, f"{repo.split('/')[1]}-pr-{n}", dock_tree(), recheck)
     if entry["outcome"] == "ok" and text.startswith("## Review"):
         say(repo, "pr", n, f"{text}\n\n---\n*The reviewer agent of the module factory ({FACTORY_REPO}), on "
             f"{sha0[:7]} exactly (CI green there): a second read, not a decision.*", a, mark=REVIEW_MARK.format(sha0))
@@ -1121,6 +1396,8 @@ def do_accept(n, a):
     so a new push clears them; only on a commit whose automated check passed"""
     if not (a.listened or a.hardware):
         raise SystemExit("factory: accept N --listened and/or --hardware")
+    if not authorized(operator_here):
+        raise SystemExit("factory: only an operator records a verdict")
     p = pr(FACTORY_REPO, n)
     sha0 = p["headRefOid"]
     run = check_run(FACTORY_REPO, p["headRefName"], sha0)
@@ -1140,6 +1417,34 @@ def do_accept(n, a):
         ledger({"phase": "accept", "run": f"accept-{n}-{sha0[:12]}", "pr": n, "sha": sha0, "context": ctx,
                 "note": desc})
         print(f"{ctx}: {FACTORY_REPO}#{n} at {sha0[:7]}")
+
+
+def do_authorize(n, a, revoke=False):
+    """an operator's grant (or its revocation) for role on pull request N's current head commit: the commit status
+    factory/authorize-ROLE, set by the signed-in operator. GitHub records who set it and keeps it on that commit only:
+    a new commit needs a new grant. Revoking sets it to 'error'"""
+    if a.role_opt not in ("reviewer", "fixer"):
+        raise SystemExit("factory: authorize N --role reviewer|fixer [--dock] [--budget USD]")
+    pol = authorized(operator_here)
+    if not pol:
+        raise SystemExit("factory: only an operator authorizes")
+    repo = DOCK_REPO if a.dock else FACTORY_REPO
+    if repo not in pol[0]["repos"]:
+        raise SystemExit(f"factory: {repo} is not in the allowlist's repos")
+    if a.role_opt == "fixer" and not job_for_pr(repo, n):
+        raise SystemExit("factory: the fixer works on the factory's own jobs only (this Mac has no job for that PR)")
+    sha0 = pr(repo, n)["headRefOid"]
+    budget = min(a.budget or BUDGET_USD[a.role_opt], pol[0]["job_usd"])
+    desc = f"revoked by {pol[1]}" if revoke else f"{a.role_opt} may run, budget ${budget:.2f}, by {pol[1]}"
+    args = ["api", f"repos/{repo}/statuses/{sha0}", "-f", f"state={'error' if revoke else 'success'}",
+            "-f", f"context={AUTH.format(a.role_opt)}", "-f", f"description={desc}"]
+    if a.dry_run:
+        print(f"  (dry run) gh {' '.join(args)}")
+    else:
+        S.gh(*args)
+    ledger({"phase": "revoke" if revoke else "authorize", "run": f"{repo}#{n}@{sha0[:12]}:{a.role_opt}", "repo": repo,
+            "pr": n, "sha": sha0, "role": a.role_opt, "by": pol[1], "budget": budget})
+    print(f"{AUTH.format(a.role_opt)} {'revoked' if revoke else 'granted'}: {repo}#{n} at {sha0[:7]}")
 
 
 # ---- open, close, status, tick
@@ -1258,6 +1563,10 @@ def do_tick(a, plan=False):
         if not plan and not read_status().get("open"):
             print("factory: closed")
             return
+        if not authorized(operator_here):               # no allowlist, or gh is not an operator: nothing at all
+            update_status(problem=f"tick {stamp()}: no valid operator authorization: nothing runs")
+            publish_status()
+            return
         problems = []
         try:
             st = work_state()
@@ -1293,8 +1602,8 @@ def do_tick(a, plan=False):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=("plan", "tick", "run", "accept", "labels", "ledger", "jobs", "open", "close",
-                                    "status"))
+    ap.add_argument("cmd", choices=("plan", "tick", "run", "accept", "authorize", "revoke", "labels", "ledger", "jobs",
+                                    "open", "close", "status"))
     ap.add_argument("role", nargs="?")
     ap.add_argument("n", nargs="?", type=int)
     ap.add_argument("--base", default="main")
@@ -1306,6 +1615,8 @@ def main(argv=None):
     ap.add_argument("--listened", action="store_true")
     ap.add_argument("--hardware", action="store_true")
     ap.add_argument("--note")
+    ap.add_argument("--role", dest="role_opt", help="authorize/revoke: reviewer or fixer")
+    ap.add_argument("--budget", type=float, help="authorize: the grant's budget in USD (capped by the allowlist)")
     a = ap.parse_args(argv)
     if a.dry_run:
         os.environ["FACTORY_DRY_STATUS"] = "1"
@@ -1331,6 +1642,10 @@ def main(argv=None):
             print(f"{f.stem:<28} {d.get('phase', ''):<10} attempts {d.get('attempts', d.get('claimed', '–'))}  "
                   f"{d.get('updated', '')}")
         return
+    if a.cmd in ("authorize", "revoke"):
+        if a.role is None or not a.role.isdigit():
+            raise SystemExit(f"factory: {a.cmd} N --role reviewer|fixer [--dock]")
+        return do_authorize(int(a.role), a, revoke=a.cmd == "revoke")
     if a.cmd == "accept":
         if a.role is None or not a.role.isdigit():
             raise SystemExit("factory: accept N --listened|--hardware")
