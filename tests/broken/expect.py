@@ -4,7 +4,7 @@
 check that names its bug (a check that passes broken modules is no check); the control, the same synth without a
 bug, must pass every check, its spec's included (a check that fails everything is no check either).
 
-The five broken against a spec (level 5) must fail that check alone: each is the control with one bug, so any other
+The six broken against a spec (level 5) must fail that check alone: each is the control with one bug, so any other
 failure means the fixture is broken, not the module. `slow` and the control need fm1-emu (FM1_LIVE): without it
 this test fails, unless --no-emu says to skip them, which it prints.
 
@@ -23,6 +23,7 @@ EXPECT = {      # the module: the check that must fail, a word its message must 
     "stuck": ("silent after release", "stuck note", False, False),
     "octave": ("accept: tuning, A4", "an octave up", True, False),
     "quiet": ("accept: level at velocity 100", "the spec's -15.0", True, False),
+    "carry": ("accept: level at velocity 100, default panel", "the spec's -15.0", True, False),
     "fat": ("accept: RAM budget", "of the spec's 16 KiB", True, False),
     "bloat": ("accept: flash budget", "of the spec's 16 KiB", True, False),
     "slow": ("accept: CPU budget", "the spec's budget 10 %", True, True),

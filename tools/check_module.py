@@ -283,28 +283,29 @@ def check_acceptance(mdir, out, rep, spec, session, size):
     items = [a for a in spec.get("accept", []) if a.get("kind") in ACCEPT_KINDS]
     if not items:
         return
-    lines, at = ["# the spec's [[accept]] criteria (tools/check_module.py writes this)", "0 phase lead"], 3000
+    # each criterion in a harness run of its own: a fresh init, the module's defaults, then only its own CCs (one
+    # run for all would carry one criterion's CCs into the next, and measure a panel the spec did not ask for)
+    T0 = 3.0                                            # the note starts here, in each run (s)
+    ran = []
     for i, a in enumerate(items):
-        for num, val in a.get("cc", []):
-            lines.append(f"{at - 100} cc {int(num)} {int(val)}")
-        lines += [f"{at} phase accept{i}", f"{at} on {int(a['note'])} {int(a.get('velocity', 100))}",
-                  f"{at + 1500} off {int(a['note'])}"]
-        a["_at"] = at
-        at += 3000
-    lines.append(f"{at} end")
-    d = out / "accept"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "script.txt").write_text("\n".join(lines) + "\n")
-    r = hbsim.run(mdir, d / "script.txt", out=d, packs=session.get("packs", ()))
-    if not rep.check("accept: harness run", r["ran"] and r["rc"] == 0, "the spec's notes, one by one"
-                     if r["ran"] and r["rc"] == 0 else f"did not run (see {r['log']})"):
+        lines = [f"# the spec's [[accept]] criterion {i + 1} (tools/check_module.py writes this)", "0 phase lead"]
+        lines += [f"{int(T0 * 1000) - 100} cc {int(num)} {int(val)}" for num, val in a.get("cc", [])]
+        lines += [f"{int(T0 * 1000)} phase accept", f"{int(T0 * 1000)} on {int(a['note'])} {int(a.get('velocity', 100))}",
+                  f"{int(T0 * 1000) + 1500} off {int(a['note'])}", f"{int(T0 * 1000) + 3000} end"]
+        d = out / "accept" / str(i + 1)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "script.txt").write_text("\n".join(lines) + "\n")
+        ran.append(hbsim.run(mdir, d / "script.txt", out=d, packs=session.get("packs", ())))
+    bad = [r for r in ran if not (r["ran"] and r["rc"] == 0)]
+    if not rep.check("accept: harness runs", not bad, f"the spec's {len(items)} criteria, each from a fresh init"
+                     if not bad else f"did not run (see {bad[0]['log']})"):
         return
-    w = wave.open(str(r["wav"]))
-    raw = w.readframes(w.getnframes())
-    left = struct.unpack(f"<{len(raw) // 2}h", raw)[::2]
-    for a in items:
+    for a, r in zip(items, ran):
+        w = wave.open(str(r["wav"]))
+        raw = w.readframes(w.getnframes())
+        left = struct.unpack(f"<{len(raw) // 2}h", raw)[::2]
         what = a.get("what") or f"{a['kind']}, MIDI {a['note']}"
-        t0 = a["_at"] / 1000
+        t0 = T0
         if a["kind"] == "pitch":
             seg = left[int((t0 + 0.6) * HB_RATE):int((t0 + 1.4) * HB_RATE)]
             f, strength, edge, k = pitch(seg, float(a["hz"]))
