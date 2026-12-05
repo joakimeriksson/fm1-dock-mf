@@ -1,0 +1,26 @@
+# ACID1, piece 2 (spec [[pieces]]): A1 held 2 s, resonance and env mod at max; saw with decay at min then max, then
+# square with decay at min then max. Velocity 90 (not accented); the rest is the default panel.
+# hbsim.py modules/acid1 modules/acid1/sim/piece2.txt --out build/hbsim/piece2
+0 phase lead
+500 cc 71 127
+500 cc 75 127
+500 cc 70 0
+500 cc 72 0
+1000 phase saw_decay_min
+1000 on 33 90
+3000 off 33
+4000 cc 72 127
+4000 phase saw_decay_max
+4000 on 33 90
+6000 off 33
+7000 cc 70 127
+7000 cc 72 0
+7000 phase square_decay_min
+7000 on 33 90
+9000 off 33
+10000 cc 72 127
+10000 phase square_decay_max
+10000 on 33 90
+12000 off 33
+12000 phase tail
+14000 end

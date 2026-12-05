@@ -1,0 +1,137 @@
+# ACID1, piece 1 (spec [[pieces]]): a 16-note A1-A2 line at 125 BPM in sixteenths (120 ms a step), played twice;
+# notes 4, 8 and 12 at velocity 127 (accented), notes 6-7 and 14-15 overlapped (legato: a slide, no new attack);
+# CC 74 swept from 20 to 110 across both passes. The rest is the default panel.
+# hbsim.py modules/acid1 modules/acid1/sim/piece1.txt --out build/hbsim/piece1
+0 phase lead
+500 cc 74 20
+1000 phase line
+1000 cc 74 20
+1000 on 33 90
+1060 cc 74 21
+1060 off 33
+1120 cc 74 23
+1120 on 33 90
+1180 cc 74 24
+1180 off 33
+1240 cc 74 26
+1240 on 45 90
+1300 cc 74 27
+1300 off 45
+1360 cc 74 29
+1360 on 33 127
+1420 cc 74 30
+1420 off 33
+1480 cc 74 31
+1480 on 36 90
+1540 cc 74 33
+1540 off 36
+1600 cc 74 34
+1600 on 40 90
+1660 cc 74 36
+1720 cc 74 37
+1720 on 43 90
+1750 off 40
+1780 cc 74 39
+1780 off 43
+1840 cc 74 40
+1840 on 45 127
+1900 cc 74 41
+1900 off 45
+1960 cc 74 43
+1960 on 33 90
+2020 cc 74 44
+2020 off 33
+2080 cc 74 46
+2080 on 38 90
+2140 cc 74 47
+2140 off 38
+2200 cc 74 49
+2200 on 40 90
+2260 cc 74 50
+2260 off 40
+2320 cc 74 51
+2320 on 33 127
+2380 cc 74 53
+2380 off 33
+2440 cc 74 54
+2440 on 45 90
+2500 cc 74 56
+2500 off 45
+2560 cc 74 57
+2560 on 43 90
+2620 cc 74 59
+2680 cc 74 60
+2680 on 40 90
+2710 off 43
+2740 cc 74 61
+2740 off 40
+2800 cc 74 63
+2800 on 33 90
+2860 cc 74 64
+2860 off 33
+2920 cc 74 66
+2920 on 33 90
+2980 cc 74 67
+2980 off 33
+3040 cc 74 69
+3040 on 33 90
+3100 cc 74 70
+3100 off 33
+3160 cc 74 71
+3160 on 45 90
+3220 cc 74 73
+3220 off 45
+3280 cc 74 74
+3280 on 33 127
+3340 cc 74 76
+3340 off 33
+3400 cc 74 77
+3400 on 36 90
+3460 cc 74 79
+3460 off 36
+3520 cc 74 80
+3520 on 40 90
+3580 cc 74 81
+3640 cc 74 83
+3640 on 43 90
+3670 off 40
+3700 cc 74 84
+3700 off 43
+3760 cc 74 86
+3760 on 45 127
+3820 cc 74 87
+3820 off 45
+3880 cc 74 89
+3880 on 33 90
+3940 cc 74 90
+3940 off 33
+4000 cc 74 91
+4000 on 38 90
+4060 cc 74 93
+4060 off 38
+4120 cc 74 94
+4120 on 40 90
+4180 cc 74 96
+4180 off 40
+4240 cc 74 97
+4240 on 33 127
+4300 cc 74 99
+4300 off 33
+4360 cc 74 100
+4360 on 45 90
+4420 cc 74 101
+4420 off 45
+4480 cc 74 103
+4480 on 43 90
+4540 cc 74 104
+4600 cc 74 106
+4600 on 40 90
+4630 off 43
+4660 cc 74 107
+4660 off 40
+4720 cc 74 109
+4720 on 33 90
+4780 cc 74 110
+4780 off 33
+4840 phase tail
+7000 end
