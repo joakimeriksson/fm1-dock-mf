@@ -391,7 +391,7 @@ class RealTimeout(unittest.TestCase):
         beats = []
         try:
             t = time.monotonic()
-            out, how = factory._claude("builder", "x", w.tmp, env, [], w.tmp, 1, 3, lambda: beats.append(1))
+            out, how = factory._claude("builder", "x", w.tmp, env, [], [w.tmp], 1, 3, lambda: beats.append(1))
         finally:
             factory.HEARTBEAT_S = old
         self.assertEqual(how, "timeout")

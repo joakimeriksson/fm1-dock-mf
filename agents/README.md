@@ -96,6 +96,19 @@ Enforced by the dispatcher, not only asked for in the prompts:
   file, a file that is not UTF-8 text or is over 512 KiB, anything shaped like a credential, or any change to the
   approved `spec.toml` rejects the whole run: `needs-human`, a comment listing the paths, nothing published. Then
   only the module's regular files are copied into a worktree the agent never saw, and the dispatcher commits them.
+- **Edits only in the module.** The builder and fixer have `Edit` only for `modules/<dir>/**` and `build/**` of their
+  own sandbox, as absolute paths (`Edit(//...)`, which Claude Code applies to `Write` too); never a bare `Edit`, which
+  reaches beyond the working directories.
+- **The checkout that judges is checked.** No tick or `run` starts while this checkout has changes (`git status`, as
+  the operator's work in progress would). Its commit is recorded before an agent runs, and its check judges nothing
+  unless the checkout is still clean and at that commit: otherwise `needs-human`, nothing published.
+- **Nothing an agent writes is posted unread.** An agent's text with anything shaped like a credential in it is held
+  back whole: not posted, not committed, `needs-human` with a fixed message; the text stays in the run's log here.
+  Every comment and pull request body goes through the same scan, and is cut at 60 000 characters.
+- **The reviewer runs from `main`.** Its working directory is an export of this repository's `main`, so the
+  `CLAUDE.md` and project settings of the run are the factory's. The pull request's tree is a second directory it
+  reads, with its `.claude/` directories removed (Claude Code loads an added directory's skills, agents, commands
+  and plugin settings); the diff still shows them.
 - **The check that decides is the dispatcher's**, from this checkout, on that commit, with a fresh fm1-dock tree;
   then CI's on GitHub. A module's own code runs only inside the harness's Docker container (no network; the trees
   read-only; only the output directory writable) or inside fm1-emu.
@@ -123,7 +136,8 @@ Enforced by the dispatcher, not only asked for in the prompts:
 
 On the Mac that runs the agents: signed in to `gh` as an operator (with `gh auth setup-git`, so git can push over
 HTTPS) and to Claude Code, the operator allowlist in place, Docker running, the JieLi toolchain and fm1-live in
-place, as for `tools/check_module.py`.
+place, as for `tools/check_module.py`. Run it from a clean checkout of `main` that nobody works in: with changes in
+it, nothing starts (a clone of its own, such as `~/.fm1-factory/trusted`, keeps your own work out of its way).
 
 ```sh
 tools/factory.py labels                       # once: the labels where they belong
@@ -175,12 +189,15 @@ python3 tests/broken/expect.py                      # the module check still cat
 
 - **What an agent reads.** Claude Code's file tools may read outside the sandbox (your home directory included).
   The environment carries no token and the agent has no network tool, so the way out is publication, which is why
-  files shaped like a credential are refused; a secret in another shape could still be copied into a module file.
+  files and texts shaped like a credential are refused; a secret in another shape (a private file's contents, say)
+  could still be copied into a module file or a comment.
   Keep the factory's Mac account free of secrets it does not need, or run the factory under a user of its own.
-- **Claude Code's own rules.** That an allowed `Bash(...)` prefix cannot be widened (`;`, `&&`, `$(...)`), and that
-  file edits stay in the working directories, are Claude Code's permission checks; the dispatcher does not repeat
-  them. Its inspection afterwards catches edits inside the sandbox, not elsewhere: the trusted checkout is outside the
-  working directories, and fm1-dock's tree is read-only and made fresh for each check.
+- **Claude Code's own rules.** That an allowed `Bash(...)` prefix cannot be widened (`;`, `&&`, `$(...)`), that
+  `Edit(//path/**)` holds edits to that path, and that an added directory's settings and `CLAUDE.md` do not apply,
+  are Claude Code's permission checks, as its documentation gives them (read on 5 December 2026; not tried with a
+  live agent here). The dispatcher does not repeat them; what it checks itself is the sandbox afterwards, and that
+  the trusted checkout is clean and unmoved before it judges. A change elsewhere in the home directory would not be
+  seen; fm1-dock's tree is read-only and made fresh for each check.
 - **The compiler.** A module's `cflags` reach the JieLi clang (in fm1-dock's build container, which mounts its trees
   writable). A flag that loads a plugin would need a binary file, which the sandbox rules refuse to import, but it
   could still run during the agent's own check of its sandbox.

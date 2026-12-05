@@ -75,6 +75,9 @@ class World:
         factory.S.gh = self.gh
         factory.S.claude = self.claude
         factory.S.verify = self.verify
+        self.trusted = ("7" * 40, "")                   # the trusted checkout: (its commit, git status's changes)
+        factory.S.trusted = lambda: self.trusted
+        self.workflows = {r: {w} for r, w in factory.CHECK_WORKFLOW.items()}     # the ones GitHub knows
         factory.S.launchctl = self.launchctl
         factory.S.notify = lambda *a: None
         factory.S.remote = lambda repo: str(self.bare[repo])
@@ -177,8 +180,10 @@ class World:
         w = self.tmp / f"other-{self.next_id}"
         self.next_id += 1
         run("git", "clone", "-q", "-b", branch, self.bare[repo], w)
+        (w / path).parent.mkdir(parents=True, exist_ok=True)
         (w / path).write_text(text)
-        run("git", "commit", "-qam", "someone else", cwd=w)
+        run("git", "add", path, cwd=w)
+        run("git", "commit", "-qm", "someone else", cwd=w)
         run("git", "push", "-q", "origin", f"HEAD:{branch}", cwd=w)
         return self.head(repo, branch)
 
@@ -229,9 +234,10 @@ class World:
         self.check_fail(cmd)
         return factory._sh(*cmd, **kw)
 
-    def claude(self, role, prompt, cwd, env, tools, dock, budget, timeout, heartbeat):
+    def claude(self, role, prompt, cwd, env, tools, dirs, budget, timeout, heartbeat):
         self.check_fail(("claude", role))
-        self.agent_calls.append({"role": role, "cwd": Path(cwd), "env": env, "tools": tools, "dock": dock})
+        self.agent_calls.append({"role": role, "cwd": Path(cwd), "env": env, "tools": tools, "dock": dirs[0],
+                                 "dirs": list(dirs), "prompt": prompt})
         heartbeat()
         fn = self.agents.get(role)
         return fn(Path(cwd), prompt) if fn else ({"result": "", "is_error": True, "subtype": "no agent"}, "ok")
@@ -355,6 +361,9 @@ class World:
                 return ""
         if kind == "run":
             if verb == "list":
+                if opt("--workflow") not in self.workflows.get(repo, ()):
+                    raise RuntimeError(f"gh run list: HTTP 404: workflow {opt('--workflow')} not found on the default "
+                                       f"branch (https://api.github.com/repos/{repo}/actions/workflows/...)")
                 br = opt("--branch")
                 rs = [r for r in reversed(self.runs) if r["repo"] == repo and r["branch"] == br]
                 return out([{k: r[k] for k in ("databaseId", "headSha", "status", "conclusion")} for r in rs])
