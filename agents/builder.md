@@ -38,7 +38,7 @@ Everything in `CLAUDE.md`'s "Never", and also: do not touch files outside `modul
 Only the pull request's description, in Markdown:
 
     ## <NAME>: <one line>
-    For joakimeriksson/fm1-dock#<issue>.
+    For #<issue> (the request).
     <what it is, what you built, what is ported from where>
 
     ### Measured (the factory's check_module.py)

@@ -8,11 +8,11 @@ posts comments and sets labels. agents/README.md is the operating manual; this d
   tools/factory.py open | close [--now] | status       the factory: a tick every TICK_S (launchd), or none
   tools/factory.py plan                                what a tick would do now; runs nothing
   tools/factory.py tick [--dry-run] [--roles R,...]    one round: at most one item per role
-  tools/factory.py run ROLE N [--dock] [--dry-run]     one role on one item now (triage/builder: fm1-dock's issue N;
-                                                       fixer: the factory's PR N; reviewer: --dock for fm1-dock's)
+  tools/factory.py run ROLE N [--dry-run]              one role on one item now (triage/builder: request issue N;
+                                                       fixer, reviewer: pull request N)
   tools/factory.py run builder 0 --spec F --dry-run    the builder on a local spec file (a trial; never published)
   tools/factory.py accept N --listened|--hardware [--note T]   the maintainer's verdict on PR N's head commit
-  tools/factory.py authorize | revoke N --role reviewer|fixer [--dock] [--budget USD]
+  tools/factory.py authorize | revoke N --role reviewer|fixer [--budget USD]
                                                        an operator's grant on PR N's current head commit
   tools/factory.py labels | ledger | jobs
 
@@ -21,7 +21,9 @@ authorized it, as GitHub records it (who added a label, wrote a comment, set a c
 repository, the issue or PR, the role, the approved spec or commit, and a budget. Checked when work is found and
 again just before the agent starts; any failure to verify denies. agents/README.md, Authorization.
 
-Two repositories: requests are issues on fm1-dock (DOCK_REPO); modules are built here (FACTORY_REPO).
+One repository: modules are asked for (issues), built (agent/* branches, draft pull requests), checked, reviewed
+and judged here, in the factory (FACTORY_REPO). fm1-dock (DOCK_REPO) uses what is built here: the factory reads its
+tree (the host, the contract, its modules) to build against, and never writes to it, nor takes work from it.
 
 Boundaries (enforced here, not only asked for in the prompts):
   - An agent works in a sandbox: a plain directory exported from git (no .git), so it can run no git and point git
@@ -72,7 +74,7 @@ FACTORY = Path(__file__).resolve().parents[1]          # the trusted checkout: i
 HOME = Path(os.environ.get("FACTORY_HOME", Path.home() / ".fm1-factory"))
 FACTORY_REPO = os.environ.get("FACTORY_REPO", "joakimeriksson/fm1-dock-mf")
 DOCK_REPO = os.environ.get("FACTORY_DOCK_REPO", "joakimeriksson/fm1-dock")
-CHECK_WORKFLOW = {FACTORY_REPO: "check.yml", DOCK_REPO: "module-check.yml"}
+CHECK_WORKFLOW = {FACTORY_REPO: "check.yml"}
 MAX_OPEN = 2                                            # agent pull requests open at once
 FIX_TRIES = 2                                           # fixer runs per pull request
 BUILD_TRIES = 2                                         # builder runs per request (a spec)
@@ -101,15 +103,15 @@ IGNORED = ("build/", ".DS_Store")                       # sandbox paths an agent
 AGENT_ENV = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "SHELL", "TERM",
              "JIELI_TOOLCHAIN", "FM1_LIVE", "HBSIM_IMAGE", "DOCKER_HOST", "DOCKER_CONTEXT", "ANTHROPIC_API_KEY",
              "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX")
-LABELS = {                                              # (d: fm1-dock's issues, f: the factory's PRs)
-    "module-request": ("1d76db", "a request for a new module: the triage agent drafts its spec", "d"),
-    "triaged": ("c5def5", "the triage agent posted a draft spec", "d"),
-    "agent-ready": ("0e8a16", "an operator approved the spec: the builder agent may start", "d"),
-    "agent-building": ("fbca04", "the builder agent has a pull request open for it in fm1-dock-mf", "d"),
-    "fix-1": ("f9d0c4", "the fixer agent ran once", "f"),
-    "fix-2": ("f9d0c4", "the fixer agent ran twice", "f"),
-    "needs-human": ("b60205", "the agents stopped: the maintainer decides", "df"),
-    "factory-status": ("5319e7", "the factory's status issue: open or closed, and what it is doing", "f"),
+LABELS = {                                              # all in the factory: requests and pull requests
+    "module-request": ("1d76db", "a request for a new module: the triage agent drafts its spec"),
+    "triaged": ("c5def5", "the triage agent posted a draft spec"),
+    "agent-ready": ("0e8a16", "an operator approved the spec: the builder agent may start"),
+    "agent-building": ("fbca04", "the builder agent has a pull request open for it"),
+    "fix-1": ("f9d0c4", "the fixer agent ran once"),
+    "fix-2": ("f9d0c4", "the fixer agent ran twice"),
+    "needs-human": ("b60205", "the agents stopped: the maintainer decides"),
+    "factory-status": ("5319e7", "the factory's status issue: open or closed, and what it is doing"),
 }
 
 
@@ -393,7 +395,7 @@ def status_body(st):
         rows.append(("Last run", f"{r['what']}: {r['outcome']} ({r['at']})"))
     return (f"{STATUS_MARK}\n## {head}\n\n| | |\n| --- | --- |\n" + "\n".join(f"| {a} | {b} |" for a, b in rows) +
             f"\n\nOpen, a maintainer's Mac runs a tick every {TICK_S // 60} minutes: triage drafts specs for "
-            f"`module-request` issues on {DOCK_REPO}, the builder starts on `agent-ready` ones, the fixer and the "
+            f"`module-request` issues on {FACTORY_REPO}, the builder starts on `agent-ready` ones, the fixer and the "
             f"reviewer follow the pull requests. A running agent updates this page every {HEARTBEAT_S // 60} "
             "minutes; past *Fresh until* nothing here is current.\n\n"
             "*Kept by `tools/factory.py`; do not edit: it is rewritten.*")
@@ -628,7 +630,7 @@ def trailers_of(repo_dir, sha):
 # ---- GitHub reads
 
 def issue(n):
-    return ghj("issue", "view", str(n), "-R", DOCK_REPO, "--json", "number,title,body,labels,comments,state,author")
+    return ghj("issue", "view", str(n), "-R", FACTORY_REPO, "--json", "number,title,body,labels,comments,state,author")
 
 
 def pr(repo, n):
@@ -642,12 +644,12 @@ def labels_of(item):
 
 
 def comments_api(n):
-    """fm1-dock issue n's comments with their ids and edit times (REST)"""
-    return ghj("api", f"repos/{DOCK_REPO}/issues/{n}/comments", "--paginate") or []
+    """request issue n's comments with their ids and edit times (REST)"""
+    return ghj("api", f"repos/{FACTORY_REPO}/issues/{n}/comments", "--paginate") or []
 
 
 def label_events(n, name):
-    ev = ghj("api", f"repos/{DOCK_REPO}/issues/{n}/events", "--paginate") or []
+    ev = ghj("api", f"repos/{FACTORY_REPO}/issues/{n}/events", "--paginate") or []
     return [e for e in ev if e.get("event") == "labeled" and e.get("label", {}).get("name") == name]
 
 
@@ -848,7 +850,7 @@ def approval(n, pol, ev):
     except Stop as e:
         raise Denied(str(e))
     return {"toml": toml, "data": data, "sha": sha(toml), "dir": data["module"]["dir"],
-            "origin": f"{DOCK_REPO}#{n}, comment {c['id']} (edited {c['updated_at']}), agent-ready by "
+            "origin": f"{FACTORY_REPO}#{n}, comment {c['id']} (edited {c['updated_at']}), agent-ready by "
                       f"{ev['actor']['login']} {ev['created_at']}"}
 
 
@@ -937,27 +939,27 @@ def grant_spent(key):
 
 
 def authorize_issue(n, label, role, budget):
-    """an fm1-dock issue's authorization: label on it now, last added by an operator, the issue not edited by anyone
+    """a request issue's authorization: label on it now, last added by an operator, the issue not edited by anyone
     else since, not stopped"""
     pol = policy()
-    need_repo(DOCK_REPO, pol)
+    need_repo(FACTORY_REPO, pol)
     acting(pol)
     it = issue(n)
     if (it or {}).get("state") != "OPEN":
-        raise Denied(f"{DOCK_REPO}#{n} is not open")
+        raise Denied(f"{FACTORY_REPO}#{n} is not open")
     labs = labels_of(it)
     if "needs-human" in labs:
-        raise Denied(f"{DOCK_REPO}#{n} is labelled needs-human")
+        raise Denied(f"{FACTORY_REPO}#{n} is labelled needs-human")
     if label not in labs:
-        raise Denied(f"{DOCK_REPO}#{n} has no {label} label")
-    ev = label_event(DOCK_REPO, n, label)
+        raise Denied(f"{FACTORY_REPO}#{n} has no {label} label")
+    ev = label_event(FACTORY_REPO, n, label)
     if not ev or (ev.get("actor") or {}).get("login") not in pol["operators"]:
-        raise Denied(f"{label} on {DOCK_REPO}#{n} was not added by an operator")
-    at, editor = issue_edit(DOCK_REPO, n)
+        raise Denied(f"{label} on {FACTORY_REPO}#{n} was not added by an operator")
+    at, editor = issue_edit(FACTORY_REPO, n)
     if at and at > ev["created_at"] and editor not in pol["operators"]:
-        raise Denied(f"{DOCK_REPO}#{n} was edited by {editor} after an operator added {label}: an operator adds it "
+        raise Denied(f"{FACTORY_REPO}#{n} was edited by {editor} after an operator added {label}: an operator adds it "
                      "again to approve it as it is now")
-    return pol, ev, grant(DOCK_REPO, "issue", n, role, f"{label}@{ev['created_at']}", budget,
+    return pol, ev, grant(FACTORY_REPO, "issue", n, role, f"{label}@{ev['created_at']}", budget,
                           ev["actor"]["login"], ev["created_at"])
 
 
@@ -979,8 +981,8 @@ def authorize_build(n):
     budget (the allowlist's job_budget_usd) covers the build, its fixes and its reviews"""
     pol, ev, _ = authorize_issue(n, "agent-ready", "builder", 0)
     ap = approval(n, pol, ev)
-    key = f"{DOCK_REPO}#{n}:build:{ap['sha'][:12]}"
-    return grant(DOCK_REPO, "issue", n, "builder", ap["sha"], pol["job_usd"] - grant_spent(key),
+    key = f"{FACTORY_REPO}#{n}:build:{ap['sha'][:12]}"
+    return grant(FACTORY_REPO, "issue", n, "builder", ap["sha"], pol["job_usd"] - grant_spent(key),
                  ev["actor"]["login"], ev["created_at"], key=key), ap
 
 
@@ -1020,6 +1022,8 @@ def authorize_pr(repo, n, role):
     """a pull request's authorization for role at its current head. A factory job's own PR: its head is a commit the
     factory pushed, its build's approval stands, its budget is not spent. Any other: an operator's commit status on
     that exact head (tools/factory.py authorize). The fixer works on factory jobs only, never on a fork"""
+    if repo != FACTORY_REPO:
+        raise Denied(f"{repo}: the factory works on its own pull requests only ({FACTORY_REPO}), never fm1-dock's")
     pol = policy()
     need_repo(repo, pol)
     acting(pol)
@@ -1047,7 +1051,7 @@ def authorize_pr(repo, n, role):
     if not sg:
         raise Denied(f"no operator authorization for {role} on {repo}#{n} at {sha0[:7]}" +
                      (" (commits since the factory's last push)" if is_job else "") +
-                     f": tools/factory.py authorize {n} --role {role}" + (" --dock" if repo == DOCK_REPO else ""))
+                     f": tools/factory.py authorize {n} --role {role}")
     key = f"{repo}#{n}:{role}:{sha0[:12]}"
     return grant(repo, "pr", n, role, sha0, sg[1] - grant_spent(key), sg[0], sg[2], key=key)
 
@@ -1066,7 +1070,7 @@ def authorized(fn, *a):
 # ---- the roles: find work (find_*), do one item (do_*)
 
 def find_triage(st):
-    items = ghj("issue", "list", "-R", DOCK_REPO, "--state", "open", "--label", "module-request", "-L", "50",
+    items = ghj("issue", "list", "-R", FACTORY_REPO, "--state", "open", "--label", "module-request", "-L", "50",
                 "--json", "number,labels") or []
     return [i["number"] for i in items if not {"triaged", "agent-ready", "needs-human"} & labels_of(i)
             and authorized(authorize_triage, i["number"])]
@@ -1078,16 +1082,16 @@ def do_triage(n, a):
         return
     it, cs, ops = got
     if any(SPEC_MARK in c["body"] and c["user"]["login"] in ops for c in cs):
-        label(DOCK_REPO, "issue", n, a, add=["triaged"])         # posted before a crash: only the label was missing
+        label(FACTORY_REPO, "issue", n, a, add=["triaged"])         # posted before a crash: only the label was missing
         return
-    data = fence("issue", f"{DOCK_REPO}#{it['number']}: {it['title']}\n\n{it['body']}\n\n" + "\n\n".join(
+    data = fence("issue", f"{FACTORY_REPO}#{it['number']}: {it['title']}\n\n{it['body']}\n\n" + "\n\n".join(
         f"--- comment by {c['user']['login']}:\n{c['body']}" for c in cs))
     dock = dock_tree()
     box = HOME / "sandbox" / f"triage-{n}"
     export(clone(FACTORY_REPO), "origin/main", box)
     text, entry = agent("triage", data, box, f"issue-{n}", dock, lambda: authorize_triage(n))
     if entry["outcome"] == "held":
-        stop(DOCK_REPO, "issue", n, a, entry["why"], f"triage-{n}")
+        stop(FACTORY_REPO, "issue", n, a, entry["why"], f"triage-{n}")
         return
     if entry["outcome"] != "ok" or "## Draft spec" not in text:
         print(f"  triage #{n}: no spec came back ({entry['outcome']})")
@@ -1097,25 +1101,25 @@ def do_triage(n, a):
     except Stop as e:
         print(f"  triage #{n}: the draft's TOML is unusable ({e}); not posted")
         return
-    say(DOCK_REPO, "issue", n, f"{SPEC_MARK}\n{text}\n\n---\n*Drafted by the triage agent of the module factory "
+    say(FACTORY_REPO, "issue", n, f"{SPEC_MARK}\n{text}\n\n---\n*Drafted by the triage agent of the module factory "
         f"({FACTORY_REPO}). To approve it as it stands, add `agent-ready`. To change it, edit this comment first: the "
         "builder builds the TOML of the latest of these comments by an operator, and only if an operator added "
         "`agent-ready` after its last edit.*", a)
-    label(DOCK_REPO, "issue", n, a, add=["triaged"])
+    label(FACTORY_REPO, "issue", n, a, add=["triaged"])
 
 
 def find_builder(st):
     if st["open_agent_prs"] >= MAX_OPEN:
         return []
-    items = ghj("issue", "list", "-R", DOCK_REPO, "--state", "open", "--label", "agent-ready", "-L", "20",
+    items = ghj("issue", "list", "-R", FACTORY_REPO, "--state", "open", "--label", "agent-ready", "-L", "20",
                 "--json", "number,labels") or []
     return [i["number"] for i in items if not {"agent-building", "needs-human"} & labels_of(i)
             and authorized(authorize_build, i["number"])][:1]
 
 
 def pr_body(text, n, ap, verdict):
-    return ((text or f"For {DOCK_REPO}#{n}.").strip() +
-            f"\n\n---\n| | |\n| --- | --- |\n| Request | {DOCK_REPO}#{n} |\n| Spec | `{ap['sha'][:16]}` ({ap['origin']}) |\n"
+    return ((text or f"For {FACTORY_REPO}#{n}.").strip() +
+            f"\n\n---\n| | |\n| --- | --- |\n| Request | {FACTORY_REPO}#{n} |\n| Spec | `{ap['sha'][:16]}` ({ap['origin']}) |\n"
             f"| This Mac's check | {verdict} |\n| Listened | not yet: `tools/factory.py accept <PR> --listened` |\n"
             f"| Played on an FM-1 | not yet: `tools/factory.py accept <PR> --hardware` |\n\n"
             "*Built by the builder agent (tools/factory.py). CI decides; the maintainer listens.*")
@@ -1128,8 +1132,8 @@ def reconcile_build(n, ap, a):
     prs = prs_for(FACTORY_REPO, branch)
     if any(p["state"] == "OPEN" for p in prs):
         p = next(p for p in prs if p["state"] == "OPEN")
-        label(DOCK_REPO, "issue", n, a, add=["agent-building"])
-        say(DOCK_REPO, "issue", n, f"The builder agent has a draft pull request for this: {FACTORY_REPO}#{p['number']} "
+        label(FACTORY_REPO, "issue", n, a, add=["agent-building"])
+        say(FACTORY_REPO, "issue", n, f"The builder agent has a draft pull request for this: {FACTORY_REPO}#{p['number']} "
             f"(branch `{branch}`).", a, mark=BUILT_MARK.format(p["number"]))
         return "done"
     if any(p["state"] == "MERGED" for p in prs):
@@ -1141,7 +1145,7 @@ def reconcile_build(n, ap, a):
         return None
     t = trailers_of(clone(FACTORY_REPO), rsha)
     job = Job(f"build-{n}")
-    if t.get("Factory-Spec") != ap["sha"] or t.get("Factory-Request") != f"{DOCK_REPO}#{n}" or \
+    if t.get("Factory-Spec") != ap["sha"] or t.get("Factory-Request") != f"{FACTORY_REPO}#{n}" or \
             rsha not in job.get("pushed", []):
         raise Stop(f"branch {branch} exists at {rsha[:7]} but is not this factory's build of this spec for this "
                    "request")
@@ -1160,8 +1164,8 @@ def open_pr(n, ap, branch, text, verdict, a):
              "--title", f"{ap['dir'].upper()}: new module (agent)", "--body", postable(pr_body(text, n, ap, verdict)))
     num = next(p["number"] for p in prs_for(FACTORY_REPO, branch) if p["state"] == "OPEN")
     Job(f"build-{n}").set(phase="pr", pr=num)
-    label(DOCK_REPO, "issue", n, a, add=["agent-building"])
-    say(DOCK_REPO, "issue", n, f"The builder agent has a draft pull request for this: {FACTORY_REPO}#{num} "
+    label(FACTORY_REPO, "issue", n, a, add=["agent-building"])
+    say(FACTORY_REPO, "issue", n, f"The builder agent has a draft pull request for this: {FACTORY_REPO}#{num} "
         f"(branch `{branch}`).", a, mark=BUILT_MARK.format(num))
     Job(f"build-{n}").set(phase="done")
 
@@ -1249,14 +1253,14 @@ def do_builder(n, a):
             (wt / "modules" / d).mkdir(parents=True)
             (wt / "modules" / d / "spec.toml").write_text(spec_text)
             git("add", f"modules/{d}/spec.toml", cwd=wt)
-            trail = {"Factory-Request": f"{DOCK_REPO}#{n}", "Factory-Spec": ap["sha"], "Factory-Role": "builder",
+            trail = {"Factory-Request": f"{FACTORY_REPO}#{n}", "Factory-Spec": ap["sha"], "Factory-Role": "builder",
                      "Factory-Attempt": str(job.get("attempts"))}
             spec_sha = commit(wt, f"{d}: the approved spec", "", trail)
             dock = dock_tree()
             box = HOME / "sandbox" / f"build-{d}"
             before = export(wt, spec_sha, box)
             job.set(trusted=trusted_head())
-            text, entry = agent("builder", fence("spec", ap["toml"]) + f"\nRequest: {DOCK_REPO}#{n}\nDirectory: "
+            text, entry = agent("builder", fence("spec", ap["toml"]) + f"\nRequest: {FACTORY_REPO}#{n}\nDirectory: "
                                 f"modules/{d}/ (spec.toml is there, as approved: do not change it)\n", box,
                                 f"issue-{n}", dock, recheck, module=d)
             if entry["outcome"] == "held":
@@ -1297,7 +1301,7 @@ def do_builder(n, a):
         if a.spec:
             print(f"  trial: {e}")
             return
-        stop(DOCK_REPO, "issue", n, a, str(e), f"build-{n}-{ap['sha'][:12]}")
+        stop(FACTORY_REPO, "issue", n, a, str(e), f"build-{n}-{ap['sha'][:12]}")
 
 
 def find_fixer(st):
@@ -1409,7 +1413,7 @@ def publish_fix(n, a, job, wt, branch, sha0, d):
 
 def find_reviewer(st):
     out, failed = [], []
-    for repo in (FACTORY_REPO, DOCK_REPO):              # each on its own: one failing hides nothing of the other's
+    for repo in (FACTORY_REPO,):                        # the factory's pull requests only: never fm1-dock's
         try:
             prs = ghj("pr", "list", "-R", repo, "--state", "open", "-L", "30",
                       "--json", "number,headRefName,headRefOid,files,comments") or []
@@ -1518,11 +1522,11 @@ def do_authorize(n, a, revoke=False):
     factory/authorize-ROLE, set by the signed-in operator. GitHub records who set it and keeps it on that commit only:
     a new commit needs a new grant. Revoking sets it to 'error'"""
     if a.role_opt not in ("reviewer", "fixer"):
-        raise SystemExit("factory: authorize N --role reviewer|fixer [--dock] [--budget USD]")
+        raise SystemExit("factory: authorize N --role reviewer|fixer [--budget USD]")
     pol = authorized(operator_here)
     if not pol:
         raise SystemExit("factory: only an operator authorizes")
-    repo = DOCK_REPO if a.dock else FACTORY_REPO
+    repo = FACTORY_REPO
     if repo not in pol[0]["repos"]:
         raise SystemExit(f"factory: {repo} is not in the allowlist's repos")
     if a.role_opt == "fixer" and not job_for_pr(repo, n):
@@ -1671,8 +1675,7 @@ def do_tick(a, plan=False):
         try:
             st = work_state()
             update_status(open_prs=st["open_agent_prs"])
-            print(f"{FACTORY_REPO} (modules) and {DOCK_REPO} (requests): {st['open_agent_prs']} agent pull requests "
-                  f"open (at most {MAX_OPEN})")
+            print(f"{FACTORY_REPO}: {st['open_agent_prs']} agent pull requests open (at most {MAX_OPEN})")
             for role in [r for r in a.roles.split(",") if r]:
                 if not plan and not read_status().get("open"):
                     break                               # closed meanwhile: nothing new starts
@@ -1708,7 +1711,6 @@ def main(argv=None):
     ap.add_argument("n", nargs="?", type=int)
     ap.add_argument("--base", default="main")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--dock", action="store_true")
     ap.add_argument("--spec")
     ap.add_argument("--roles", default="triage,reviewer,fixer,builder")
     ap.add_argument("--now", action="store_true", help="close: unload at once (ends a run under way)")
@@ -1723,10 +1725,9 @@ def main(argv=None):
     if a.cmd in ("open", "close", "status"):
         return {"open": do_open, "close": do_close, "status": do_status}[a.cmd](a)
     if a.cmd == "labels":
-        for name, (color, desc, where) in LABELS.items():
-            for repo in [r for k, r in (("d", DOCK_REPO), ("f", FACTORY_REPO)) if k in where]:
-                S.gh("label", "create", name, "-R", repo, "--color", color, "--description", desc, "--force")
-                print(f"label {name} on {repo}")
+        for name, (color, desc) in LABELS.items():
+            S.gh("label", "create", name, "-R", FACTORY_REPO, "--color", color, "--description", desc, "--force")
+            print(f"label {name} on {FACTORY_REPO}")
         return
     if a.cmd == "ledger":
         rows = [r for r in ledger_rows() if r.get("phase", "end") == "end"]
@@ -1744,7 +1745,7 @@ def main(argv=None):
         return
     if a.cmd in ("authorize", "revoke"):
         if a.role is None or not a.role.isdigit():
-            raise SystemExit(f"factory: {a.cmd} N --role reviewer|fixer [--dock]")
+            raise SystemExit(f"factory: {a.cmd} N --role reviewer|fixer")
         return do_authorize(int(a.role), a, revoke=a.cmd == "revoke")
     if a.cmd == "accept":
         if a.role is None or not a.role.isdigit():
@@ -1760,7 +1761,7 @@ def main(argv=None):
     with Locked("lock", wait=False) as lock:
         if not lock.got:
             raise SystemExit("factory: a tick or a run is under way")
-        item = ((DOCK_REPO if a.dock else FACTORY_REPO), a.n) if a.role == "reviewer" else a.n
+        item = (FACTORY_REPO, a.n) if a.role == "reviewer" else a.n
         ROLES[a.role][1](item, a)
 
 

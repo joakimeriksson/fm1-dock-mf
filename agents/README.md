@@ -2,22 +2,21 @@
 
 Four roles, each a headless Claude Code run (`claude -p`) started by `tools/factory.py` (the dispatcher) on a
 maintainer's Mac. A role's prompt is its file here; `CLAUDE.md` at the root holds the rules every role works under.
-Requests are issues on fm1-dock; modules are built here, in fm1-dock-mf, on `agent/<module>` branches with draft
-pull requests here. Every agent run costs money, so every one needs an operator's authorization (below). Two
+Everything happens here, in fm1-dock-mf: requests are its issues, and modules are built on `agent/<module>` branches
+with draft pull requests here. fm1-dock uses what is built; the factory only reads its tree, to build against. Every agent run costs money, so every one needs an operator's authorization (below). Two
 decisions stay with the maintainer: approving a spec (`agent-ready`), and accepting a module after listening to it,
 and playing it on an FM-1, before the merge.
 
 | Role | Starts when (and only if authorized) | Gets | Gives back |
 | --- | --- | --- | --- |
-| [triage](triage.md) | an operator labelled an fm1-dock issue `module-request`, and it has no spec | the issue, and comments up to the label (later ones: operators' only) | a draft spec, which the dispatcher posts |
+| [triage](triage.md) | an operator labelled an issue here `module-request`, and it has no spec | the issue, and comments up to the label (later ones: operators' only) | a draft spec, which the dispatcher posts |
 | [builder](builder.md) | an operator added `agent-ready` after the operator's spec comment was last edited | the approved spec | files in `modules/<dir>/`, and the PR's account |
 | [fixer](fixer.md) | the check is red on a factory job's PR, at a commit the factory pushed (twice per PR at most) | the failing lines, the spec, operators' comments | files in `modules/<dir>/`, and a comment |
 | [reviewer](reviewer.md) | the check is green on a factory job's PR at the factory's commit, or an operator authorized that exact commit | that commit's tree, diff and spec | a review, which the dispatcher posts |
 
 ## Authorization: deny by default
 
-Anyone may open an issue on fm1-dock or a pull request on either repository: that is intake, and it starts
-nothing. Paid work starts only when an **operator**, a GitHub login in the allowlist, authorized it, and the
+Anyone may open an issue or a pull request here: that is intake, and it starts nothing. Paid work starts only when an **operator**, a GitHub login in the allowlist, authorized it, and the
 dispatcher checks that through what GitHub itself records: who added a label (the issue's events), who wrote a
 comment, who set a commit status. A label's name, a comment's text ("approved", "/agent-ready"), a branch called
 `agent/...`, a green check or the environment never authorize anything.
@@ -49,7 +48,7 @@ looked at that commit and said so:
 
 ```sh
 tools/factory.py authorize 12 --role reviewer [--budget 3]       # a factory PR, at its current head
-tools/factory.py authorize 160 --role reviewer --dock            # an fm1-dock PR (a fork's included)
+tools/factory.py authorize 14 --role reviewer                   # an outside PR here (a fork's included)
 tools/factory.py authorize 12 --role fixer                       # a factory job's PR, after an outside commit
 tools/factory.py revoke 12 --role reviewer
 ```

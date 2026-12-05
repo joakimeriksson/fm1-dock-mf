@@ -3,7 +3,8 @@
 This repository is where modules for **fm1-dock** (the host firmware for the M-VAVE FM-1 and the SMK-37 that loads
 synth modules from flash) are built, and where existing synths are ported to it. Each module is a directory under
 `modules/` that builds, with fm1-dock's tools, into a `.dock` file. fm1-dock itself is another repository: it stays
-the host, and its issues are where modules are asked for. This file says what a module must be, the one command that
+the host and uses what is built here. Modules are asked for here (issues labelled `module-request`), built here
+and reviewed here; the factory takes no work from fm1-dock and writes nothing to it. This file says what a module must be, the one command that
 says whether it is ready, and what an agent never does.
 
 ## Where things are

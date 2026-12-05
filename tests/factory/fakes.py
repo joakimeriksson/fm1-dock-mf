@@ -103,7 +103,7 @@ class World:
 
     def label(self, n, name, actor, repo=None, remove=False):
         """actor adds (or removes) a label on an fm1-dock issue: GitHub records who"""
-        iss = self.issues[repo or factory.DOCK_REPO][n]
+        iss = self.issues[repo or factory.FACTORY_REPO][n]
         self.advance(minutes=1)
         (iss["labels"].discard if remove else iss["labels"].add)(name)
         iss["events"].append({"event": "unlabeled" if remove else "labeled", "label": {"name": name},
@@ -190,11 +190,11 @@ class World:
     # ---- the world's actors
 
     def request(self, n=7, spec=SPEC_TOML, approve=True, approver=MAINTAINER, edit_after=False):
-        """an fm1-dock issue asking for a module, with the maintainer's spec comment, approved (agent-ready) or not"""
+        """a request issue (in the factory) asking for a module, with the maintainer's spec comment, approved (agent-ready) or not"""
         iss = {"number": n, "title": "TINY please", "body": "a tiny synth", "state": "OPEN",
                "author": {"login": "someone"}, "labels": {"module-request"}, "comments": [], "events": []}
-        self.issues[factory.DOCK_REPO][n] = iss
-        self.comment(factory.DOCK_REPO, n, MAINTAINER, f"{factory.SPEC_MARK}\n## Draft spec\n```toml\n{spec}```\n")
+        self.issues[factory.FACTORY_REPO][n] = iss
+        self.comment(factory.FACTORY_REPO, n, MAINTAINER, f"{factory.SPEC_MARK}\n## Draft spec\n```toml\n{spec}```\n")
         self.advance(minutes=5)
         iss["events"].append({"event": "labeled", "label": {"name": "module-request"},
                               "actor": {"login": MAINTAINER}, "created_at": self.iso()})
@@ -390,7 +390,7 @@ class World:
         return self.prs[factory.FACTORY_REPO]
 
     def dock_issue(self, n):
-        return self.issues[factory.DOCK_REPO][n]
+        return self.issues[factory.FACTORY_REPO][n]
 
 
 def args(**kw):
