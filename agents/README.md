@@ -3,15 +3,82 @@
 Four roles, each a headless Claude Code run (`claude -p`) started by `tools/factory.py` (the dispatcher) on a
 maintainer's Mac. A role's prompt is its file here; `CLAUDE.md` at the root holds the rules every role works under.
 Requests are issues on fm1-dock; modules are built here, in fm1-dock-mf, on `agent/<module>` branches with draft
-pull requests here. Two decisions stay with the maintainer: approving a spec (`agent-ready`), and accepting a module
-after listening to it, and playing it on an FM-1, before the merge.
+pull requests here. Every agent run costs money, so every one needs an operator's authorization (below). Two
+decisions stay with the maintainer: approving a spec (`agent-ready`), and accepting a module after listening to it,
+and playing it on an FM-1, before the merge.
 
-| Role | Starts when | Gets | Gives back |
+| Role | Starts when (and only if authorized) | Gets | Gives back |
 | --- | --- | --- | --- |
-| [triage](triage.md) | an fm1-dock issue labelled `module-request` has no spec | the issue (as data) | a draft spec, which the dispatcher posts |
-| [builder](builder.md) | the maintainer adds `agent-ready` after the spec's last edit | the approved spec | files in `modules/<dir>/`, and the PR's account |
-| [fixer](fixer.md) | the check is red on an `agent/*` PR's head (twice per PR at most) | the failing lines, the spec | files in `modules/<dir>/`, and a comment |
-| [reviewer](reviewer.md) | the check is green on a module PR's head (here or on fm1-dock), not yet reviewed there | that commit's tree, diff and spec | a review, which the dispatcher posts |
+| [triage](triage.md) | an operator labelled an fm1-dock issue `module-request`, and it has no spec | the issue, and comments up to the label (later ones: operators' only) | a draft spec, which the dispatcher posts |
+| [builder](builder.md) | an operator added `agent-ready` after the operator's spec comment was last edited | the approved spec | files in `modules/<dir>/`, and the PR's account |
+| [fixer](fixer.md) | the check is red on a factory job's PR, at a commit the factory pushed (twice per PR at most) | the failing lines, the spec, operators' comments | files in `modules/<dir>/`, and a comment |
+| [reviewer](reviewer.md) | the check is green on a factory job's PR at the factory's commit, or an operator authorized that exact commit | that commit's tree, diff and spec | a review, which the dispatcher posts |
+
+## Authorization: deny by default
+
+Anyone may open an issue on fm1-dock or a pull request on either repository: that is intake, and it starts
+nothing. Paid work starts only when an **operator**, a GitHub login in the allowlist, authorized it, and the
+dispatcher checks that through what GitHub itself records: who added a label (the issue's events), who wrote a
+comment, who set a commit status. A label's name, a comment's text ("approved", "/agent-ready"), a branch called
+`agent/...`, a green check or the environment never authorize anything.
+
+**The allowlist** is `~/.config/fm1-factory/operators.toml` (or `$FACTORY_OPERATORS`), outside every worktree and
+sandbox. It must be a regular file (not a link), owned by the user running the factory and writable by no one else:
+
+```toml
+operators = ["joakimeriksson"]                  # GitHub logins; nobody else authorizes paid work
+repos = ["joakimeriksson/fm1-dock-mf", "joakimeriksson/fm1-dock"]
+job_budget_usd = 45                             # one request's build, fixes and reviews together
+```
+
+Missing, malformed, too open, or `gh` signed in as someone who is not an operator: nothing runs, and the status
+says so. Any error while checking (GitHub down, a field missing) is a denial too.
+
+**What a grant is bound to.** Each grant names the repository, the issue or pull request, the role, the content
+(the approved spec's SHA-256, or a commit) and a budget, and the ledger records it with every run.
+
+| Role | Authorized by | Void when |
+| --- | --- | --- |
+| triage | `module-request`, last added by an operator | the label is removed or last added by someone else; the issue edited by a non-operator since |
+| builder | `agent-ready`, last added by an operator after the operator's spec comment was last edited | the same, or the spec edited since; the job's budget is spent |
+| fixer | the factory's own job: its PR's head is a commit the dispatcher pushed, and the build's approval still holds | any other commit on the branch; `agent-ready` removed; `needs-human`; the job's budget is spent. Never a fork, never a PR without a job on this Mac |
+| reviewer | as the fixer, or an operator's commit status `factory/authorize-reviewer` on the PR's exact head | a new commit (a status belongs to one commit); the status revoked |
+
+A commit someone else pushes onto a factory branch (or any outside PR) is not authorized until an operator has
+looked at that commit and said so:
+
+```sh
+tools/factory.py authorize 12 --role reviewer [--budget 3]       # a factory PR, at its current head
+tools/factory.py authorize 160 --role reviewer --dock            # an fm1-dock PR (a fork's included)
+tools/factory.py authorize 12 --role fixer                       # a factory job's PR, after an outside commit
+tools/factory.py revoke 12 --role reviewer
+```
+
+The grant is a commit status set by the signed-in operator on that one commit; the budget is capped by the role's
+cap and `job_budget_usd`. A grant set by anyone who is not an operator (a collaborator, a workflow's token) is a
+denial, not a grant.
+
+**Checked twice.** When the work is found, and again immediately before the agent starts: a label removed, a commit
+pushed or a grant revoked in between, and the agent never starts (the ledger records a `denied` row). A tick, `run`
+and a local `--spec` trial go through the same checks; `accept`, `authorize` and `revoke` need an operator as well.
+
+**Revoking.** Remove `agent-ready` (or `module-request`) from the issue, label the PR `needs-human`, or
+`tools/factory.py revoke`. To stop everything, `tools/factory.py close`, or empty the allowlist.
+
+**GitHub Actions on outside pull requests.** CI (`check.yml`) runs a module's code on GitHub's runners, but never
+authorizes an agent. Each repository has its own setting for whether an outside contributor's PR runs workflows at
+all: *Settings → Actions → General → Approval for running fork pull request workflows from contributors*. Both
+repositories are on GitHub's default, *Require approval for first-time contributors* (read on 2026-12-05). The
+stricter choice is **Require approval for all external contributors**, so that every outside PR's CI waits for you.
+Set it on both, by hand or with:
+
+```sh
+for r in joakimeriksson/fm1-dock-mf joakimeriksson/fm1-dock; do
+  gh api -X PUT repos/$r/actions/permissions/fork-pr-contributor-approval -f approval_policy=all_external_contributors
+done
+```
+
+The factory does not change repository settings.
 
 ## What an agent can and cannot do
 
@@ -35,13 +102,14 @@ Enforced by the dispatcher, not only asked for in the prompts:
 
 ## Jobs that survive a crash
 
-- **Approval is bound to a spec.** The builder takes the TOML of the latest spec comment by the maintainer, and only
-  if `agent-ready` was added by the maintainer *after* that comment's last edit. Edit an approved spec, and it must be
+- **Approval is bound to a spec.** The builder takes the TOML of the latest spec comment by an operator, and only
+  if an operator added `agent-ready` *after* that comment's last edit. Edit an approved spec, and it must be
   approved again (remove and add `agent-ready`). The spec's SHA-256 is in `modules/<dir>/spec.toml`, in every
   commit's `Factory-Spec:` trailer and in the PR.
 - **Reconciled before work.** For a request: an open or merged PR on `agent/<dir>` means done (the label and the
   issue comment are repaired if a crash lost them); a closed PR, or a branch not built from this spec for this
-  request, means `needs-human`; a branch built from this spec without a PR gets its PR, without a rebuild.
+  request (or not pushed by this dispatcher), means `needs-human`; a branch this dispatcher pushed from this spec
+  without a PR gets its PR, without a rebuild.
 - **Local state** (`~/.fm1-factory/jobs/`) keeps a built and verified commit, so a failure while pushing resumes at
   the push. `tools/factory.py jobs` lists them.
 - **No force-push.** A new branch is pushed plainly (refused if it exists); the fixer's commit is a fast-forward of
@@ -53,8 +121,9 @@ Enforced by the dispatcher, not only asked for in the prompts:
 
 ## Running it
 
-On the Mac that runs the agents: signed in to `gh` (with `gh auth setup-git`, so git can push over HTTPS) and to
-Claude Code, Docker running, the JieLi toolchain and fm1-live in place, as for `tools/check_module.py`.
+On the Mac that runs the agents: signed in to `gh` as an operator (with `gh auth setup-git`, so git can push over
+HTTPS) and to Claude Code, the operator allowlist in place, Docker running, the JieLi toolchain and fm1-live in
+place, as for `tools/check_module.py`.
 
 ```sh
 tools/factory.py labels                       # once: the labels where they belong
@@ -115,7 +184,13 @@ python3 tests/broken/expect.py                      # the module check still cat
 - **The compiler.** A module's `cflags` reach the JieLi clang (in fm1-dock's build container, which mounts its trees
   writable). A flag that loads a plugin would need a binary file, which the sandbox rules refuse to import, but it
   could still run during the agent's own check of its sandbox.
-- **One Mac.** Job files are local; a second Mac would see a half-finished build only through GitHub (a branch
-  without a PR is still recovered; a build that never pushed would run again there).
+- **One Mac.** Job files are local, and they are what marks a PR as the factory's own job (the commits it pushed).
+  A second Mac, or a lost `~/.fm1-factory/jobs/`, sees the factory's PRs as outside PRs: no fixer, and a review
+  only with `authorize`. A branch without a PR that this Mac did not record pushing goes to `needs-human`.
+- **Operators are trusted with their account.** Authorization proves a GitHub login, not a person: someone holding
+  an operator's token, or a stolen session, is that operator. The dispatcher's own `gh` login must be an operator,
+  since it posts and pushes in that name.
+- **What a review reads.** An authorized review reads the PR's description and diff as written by its author; they
+  reach the agent as data between tags, and the reviewer can only comment, but they are not the operator's words.
 - **The device.** Every check is on this computer or in fm1-emu. Nothing is known about a module on an FM-1 until
   `factory/hardware` says a person played it there.

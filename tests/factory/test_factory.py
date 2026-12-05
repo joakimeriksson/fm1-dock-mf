@@ -331,6 +331,8 @@ class Reviewer(Base):
         self.w.push_as_someone(F, "agent/tiny", "modules/tiny/module.cfg", "name = TINY\nversion = 3\n")
         self.assertEqual(factory.find_reviewer({}), [])               # new commit, CI not green yet
         self.w.ci(F, "agent/tiny", "success")
+        self.assertEqual(factory.find_reviewer({}), [])               # not the factory's commit: no grant yet
+        factory.main(["authorize", str(n), "--role", "reviewer"])     # an operator grants it on this commit
         self.assertEqual(len(factory.find_reviewer({})), 1)
 
 
@@ -535,9 +537,9 @@ class Accept(Base):
         self.w.ci(F, "agent/tiny", "success")
         sha1 = self.w.head(F, "agent/tiny")
         factory.do_accept(n, args(listened=True, note="clean, in tune"))
-        self.assertEqual(self.w.statuses[sha1], {"factory/listened": "success"})
+        self.assertEqual(self.w.status_of(sha1), {"factory/listened": "success"})
         sha2 = self.w.push_as_someone(F, "agent/tiny", "modules/tiny/module.cfg", "name = TINY\nversion = 4\n")
-        self.assertNotIn(sha2, self.w.statuses)                       # a new commit is not accepted
+        self.assertEqual(self.w.status_of(sha2), {})                       # a new commit is not accepted
         self.assertEqual(factory.ledger_rows()[-1]["sha"], sha1)
 
 

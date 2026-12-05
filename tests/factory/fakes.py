@@ -48,12 +48,15 @@ class Injected(RuntimeError):
 class World:
     def __init__(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="factory-test-"))
-        os.environ["FACTORY_MAINTAINER"] = MAINTAINER
+        os.environ.pop("FACTORY_MAINTAINER", None)
         os.environ["FACTORY_QUIET"] = "1"
         os.environ.pop("FACTORY_DRY_STATUS", None)
         os.environ["GIT_AUTHOR_NAME"] = os.environ["GIT_COMMITTER_NAME"] = "test"
         os.environ["GIT_AUTHOR_EMAIL"] = os.environ["GIT_COMMITTER_EMAIL"] = "test@invalid"
         factory.HOME = self.tmp / "home"
+        self.gh_user = MAINTAINER                       # who gh is signed in as
+        factory.OPERATORS_FILE = self.tmp / "config" / "operators.toml"
+        self.operators([MAINTAINER])
         self.t = datetime.datetime(2026, 12, 5, 10, 0, tzinfo=datetime.timezone.utc)
         self.bare = {factory.FACTORY_REPO: self.seed("mf", {"CLAUDE.md": "rules\n", "modules/README.md": "workshop\n",
                                                            "tools/check_module.py": "# trusted\n"}),
@@ -61,7 +64,7 @@ class World:
                                                            "modules/sine/sine.c": "/* sine */\n"})}
         self.issues = {factory.DOCK_REPO: {}, factory.FACTORY_REPO: {}}
         self.prs = {factory.DOCK_REPO: {}, factory.FACTORY_REPO: {}}
-        self.runs, self.statuses, self.log = [], {}, []
+        self.runs, self.statuses, self.log = [], [], []
         self.next_num, self.next_id = 100, 5000
         self.loaded = set()
         self.fail = []                                  # [(predicate(args) -> bool, times)]
@@ -79,6 +82,52 @@ class World:
         factory.S.sh = self.sh
         factory.S.which = lambda tool: f"/usr/local/bin/{tool}"
         factory.S.launch_agents = self.tmp / "LaunchAgents"
+
+    def operators(self, logins, job_budget_usd=45, repos=None, mode=0o600):
+        f = factory.OPERATORS_FILE
+        f.parent.mkdir(parents=True, exist_ok=True)
+        repos = repos if repos is not None else [factory.FACTORY_REPO, factory.DOCK_REPO]
+        f.write_text(f"operators = {json.dumps(logins)}\nrepos = {json.dumps(repos)}\n"
+                     f"job_budget_usd = {job_budget_usd}\n")
+        f.chmod(mode)
+
+    def status_of(self, sha):
+        """the latest state of each context on sha"""
+        out = {}
+        for x in sorted((x for x in self.statuses if x["sha"] == sha), key=lambda x: x["id"]):
+            out[x["context"]] = x["state"]
+        return out
+
+    def label(self, n, name, actor, repo=None, remove=False):
+        """actor adds (or removes) a label on an fm1-dock issue: GitHub records who"""
+        iss = self.issues[repo or factory.DOCK_REPO][n]
+        self.advance(minutes=1)
+        (iss["labels"].discard if remove else iss["labels"].add)(name)
+        iss["events"].append({"event": "unlabeled" if remove else "labeled", "label": {"name": name},
+                              "actor": {"login": actor}, "created_at": self.iso()})
+
+    def edit_issue(self, n, editor, body="(edited)"):
+        iss = self.dock_issue(n)
+        self.advance(minutes=1)
+        iss["body"], iss["edited_at"], iss["editor"] = body, self.iso(), editor
+
+    def fork_pr(self, repo, branch, files, owner="mallory"):
+        """a pull request from a fork whose branch has the factory's name; its commit is kept under refs/forks/"""
+        w = self.tmp / f"fork-{self.next_id}"
+        self.next_id += 1
+        run("git", "clone", "-q", self.bare[repo], w)
+        for path, text in files.items():
+            (w / path).parent.mkdir(parents=True, exist_ok=True)
+            (w / path).write_text(text)
+        run("git", "add", "-A", cwd=w)
+        run("git", "commit", "-qm", "from a fork", cwd=w)
+        self.next_num += 1
+        ref = f"refs/forks/{self.next_num}"
+        run("git", "push", "-q", "origin", f"HEAD:{ref}", cwd=w)
+        self.prs[repo][self.next_num] = {"number": self.next_num, "title": "a fork", "body": "please", "state": "OPEN",
+                                         "head": branch, "base": "main", "labels": set(), "comments": [],
+                                         "author": {"login": owner}, "ref": ref, "fork": owner}
+        return self.next_num
 
     # ---- time, failures
 
@@ -112,9 +161,9 @@ class World:
         run("git", "push", "-q", "origin", "HEAD:main", cwd=w)
         return bare
 
-    def head(self, repo, branch):
-        r = subprocess.run(["git", "-C", str(self.bare[repo]), "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
-                           capture_output=True, text=True)
+    def head(self, repo, branch, ref=None):
+        r = subprocess.run(["git", "-C", str(self.bare[repo]), "rev-parse", "--verify", "-q",
+                            ref or f"refs/heads/{branch}"], capture_output=True, text=True)
         return r.stdout.strip() or None
 
     def files_of(self, repo, branch):
@@ -142,10 +191,10 @@ class World:
         self.issues[factory.DOCK_REPO][n] = iss
         self.comment(factory.DOCK_REPO, n, MAINTAINER, f"{factory.SPEC_MARK}\n## Draft spec\n```toml\n{spec}```\n")
         self.advance(minutes=5)
+        iss["events"].append({"event": "labeled", "label": {"name": "module-request"},
+                              "actor": {"login": MAINTAINER}, "created_at": self.iso()})
         if approve:
-            iss["labels"].add("agent-ready")
-            iss["events"].append({"event": "labeled", "label": {"name": "agent-ready"}, "actor": {"login": approver},
-                                  "created_at": self.iso()})
+            self.label(n, "agent-ready", approver)
         if edit_after:
             self.advance(minutes=5)
             iss["comments"][-1]["updated_at"] = self.iso()
@@ -157,13 +206,15 @@ class World:
         item["comments"].append({"id": self.next_id, "user": {"login": who}, "author": {"login": who}, "body": body,
                                  "created_at": self.iso(), "updated_at": self.iso()})
 
-    def ci(self, repo, branch, conclusion=None, log=""):
-        """CI on branch's head: conclusion given, or the fake verify on the pushed module"""
-        sha = self.head(repo, branch)
+    def ci(self, repo, branch, conclusion=None, log="", sha=None):
+        """CI on branch's head (or sha: a fork's): conclusion given, or the fake verify on the pushed module"""
+        sha = sha or self.head(repo, branch)
         if conclusion is None:
             w = self.tmp / f"ci-{sha[:8]}"
             if not w.exists():
-                run("git", "clone", "-q", "-b", branch, self.bare[repo], w)
+                run("git", "clone", "-q", self.bare[repo], w)
+                run("git", "-C", w, "fetch", "-q", "origin", sha)
+                run("git", "-C", w, "checkout", "-q", sha)
             mods = [d for d in (w / "modules").iterdir() if d.is_dir()]
             conclusion = "success" if all(self.verify_ok(d) for d in mods) else "failure"
             log = "" if conclusion == "success" else "check\tCheck\t  FAIL accept: tuning: 466 Hz, +100 cents"
@@ -209,9 +260,19 @@ class World:
         repo = opt("-R")
         out = lambda v: json.dumps(v)
         if a[:2] == ["api", "user"]:
-            return MAINTAINER + "\n"
+            return self.gh_user + "\n"
+        if a[:2] == ["api", "graphql"]:
+            f = dict(x.split("=", 1) for x in opts("-F"))
+            i = self.issues[f"{f['o']}/{f['r']}"][int(f["n"])]
+            return out({"data": {"repository": {"issue": {"lastEditedAt": i.get("edited_at"),
+                                                          "editor": {"login": i["editor"]} if i.get("editor") else None}}}})
         if a[0] == "api":
             path = a[1]
+            if "/commits/" in path and path.endswith("/statuses"):
+                sha = path.split("/")[-2]
+                return out([{"context": x["context"], "state": x["state"], "description": x["description"],
+                             "creator": {"login": x["creator"]}, "created_at": x["created_at"], "id": x["id"]}
+                            for x in reversed(self.statuses) if x["sha"] == sha])
             if path.endswith("/comments"):
                 n = int(path.split("/")[-2])
                 r = "/".join(path.split("/")[1:3])
@@ -224,7 +285,10 @@ class World:
             if "/statuses/" in path:
                 sha = path.split("/")[-1]
                 f = dict(x.split("=", 1) for x in opts("-f"))
-                self.statuses.setdefault(sha, {})[f["context"]] = f["state"]
+                self.next_id += 1
+                self.statuses.append({"sha": sha, "context": f["context"], "state": f["state"], "id": self.next_id,
+                                      "description": f.get("description", ""), "creator": self.gh_user,
+                                      "created_at": self.iso()})
                 return "{}"
         kind, verb = a[0], a[1]
         if kind == "label":
@@ -250,11 +314,14 @@ class World:
             if verb == "edit":
                 if "--body" in a:
                     items[n]["body"] = opt("--body")
-                items[n]["labels"] |= set(opts("--add-label"))
+                for l in opts("--add-label"):
+                    items[n]["labels"].add(l)
+                    items[n]["events"].append({"event": "labeled", "label": {"name": l},
+                                               "actor": {"login": self.gh_user}, "created_at": self.iso()})
                 items[n]["labels"] -= set(opts("--remove-label"))
                 return ""
             if verb == "comment":
-                self.comment(repo, n, MAINTAINER, opt("--body"))
+                self.comment(repo, n, self.gh_user, opt("--body"))
                 return ""
             if verb == "pin":
                 return ""
@@ -284,7 +351,7 @@ class World:
                 p["labels"] -= set(opts("--remove-label"))
                 return ""
             if verb == "comment":
-                self.comment(repo, n, MAINTAINER, opt("--body"))
+                self.comment(repo, n, self.gh_user, opt("--body"))
                 return ""
         if kind == "run":
             if verb == "list":
@@ -297,13 +364,15 @@ class World:
         raise AssertionError(f"fake gh: not modelled: {shlex.join(map(str, a))}")
 
     def pr_json(self, repo, p):
-        sha = self.head(repo, p["head"])
+        sha = self.head(repo, p["head"], p.get("ref"))
         if sha:                                         # GitHub keeps refs/pull/N/head at the branch's head
             run("git", "-C", self.bare[repo], "update-ref", f"refs/pull/{p['number']}/head", sha)
         return {"number": p["number"], "title": p["title"], "body": p["body"], "state": p["state"],
                 "headRefName": p["head"], "headRefOid": sha, "baseRefName": p["base"], "isDraft": True,
                 "author": p["author"], "labels": [{"name": l} for l in sorted(p["labels"])],
-                "files": [{"path": f} for f in (self.files_of(repo, p["head"]) if sha else [])],
+                "isCrossRepository": bool(p.get("fork")),
+                "headRepositoryOwner": {"login": p.get("fork") or repo.split("/")[0]},
+                "files": [{"path": f} for f in (self.files_of(repo, sha) if sha else [])],
                 "comments": [{"author": c["author"], "body": c["body"]} for c in p["comments"]]}
 
     # ---- conveniences
