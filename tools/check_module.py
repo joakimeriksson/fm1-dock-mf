@@ -62,6 +62,7 @@ FACTORY = Path(__file__).resolve().parents[1]
 DOCK = Path(os.environ.get("FM1_DOCK", Path.home() / "work" / "fm1-dock")).expanduser().resolve()
 if not (DOCK / "tools" / "hbmod.py").exists():
     raise SystemExit(f"check_module: no fm1-dock at {DOCK} (set FM1_DOCK to a checkout of fm1-dock)")
+os.environ.setdefault("JIELI_TOOLCHAIN", str(Path.home() / ".jieli" / "toolchain"))     # fm1-dock's build reads it
 import importlib.util  # noqa: E402
 _spec = importlib.util.spec_from_file_location("hbsim", FACTORY / "tools" / "hbsim.py")
 hbsim = importlib.util.module_from_spec(_spec)      # the factory's, by its path: fm1-dock's tools/ goes first on
@@ -388,7 +389,7 @@ def file_sha(p):
 
 def provenance(mdir):
     live = Path(os.environ.get("FM1_LIVE", Path.home() / "work/fm1-emu/target/release/fm1-live")).expanduser()
-    tc = Path(os.environ.get("JIELI_TOOLCHAIN", Path.home() / ".jieli/toolchain")).expanduser()
+    tc = Path(os.environ["JIELI_TOOLCHAIN"]).expanduser()
     return {"module": {"dir": str(mdir), **(git_state(mdir) or {"commit": None})},
             "factory": git_state(FACTORY), "fm1_dock": git_state(DOCK),
             "fm1_live": {"path": str(live), "sha256": file_sha(live), "fm1_emu": os.environ.get("FM1_EMU")},
