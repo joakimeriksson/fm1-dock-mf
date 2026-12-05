@@ -15,6 +15,8 @@ export FM1_DOCK=~/work/fm1-dock               # a checkout of fm1-dock
 tools/check_module.py --dock sine             # one of fm1-dock's modules
 tools/check_module.py pebble                  # one of the factory's
 python3 tests/broken/expect.py                # the checks still catch what they must
+python3 -m unittest discover -s tests/factory # the dispatcher's orchestration (no GitHub, no agents)
+python3 tests/factory/demo.py                 # a MOCKED end-to-end run
 ```
 
 GPL-3.0-only, as fm1-dock. `sdk/host/hb_host_sim.c` grew from fm1-klingklang's `tests/kk_host.c`.

@@ -43,13 +43,30 @@ Only the comment's text, in Markdown, nothing before or after it. Its form:
     source = "<code URL and commit, a manual, or none>"
     licence = "<the reference code's licence, or n/a>"
 
-    [budgets]
+    [budgets]                  # enforced: worst block in fm1-emu, RAM and .dock size
     cpu_worst_pct = 50
     ram_kib = 0
     flash_kib = 0
     polyphony = 0
 
-    [[targets]]
+    # What the check measures itself (tools/check_module.py; the budgets above are checked too). Only these kinds:
+    [[accept]]
+    kind = "pitch"             # a held note's fundamental
+    what = "<e.g. tuning, A4 with the filter open>"
+    note = 69
+    hz = 440.0
+    cents = 3
+    cc = [[74, 127]]           # control changes sent before the note, if the patch needs them
+
+    [[accept]]
+    kind = "level"             # a held note's peak
+    what = "<e.g. level at velocity 127>"
+    note = 60
+    velocity = 127
+    peak_dbfs = -12.0
+    db = 3
+
+    [[targets]]                # everything else measurable, for the listener and the reviewer
     what = "<a measurable property>"
     value = "<value with unit>"
     tolerance = "<+- value>"
