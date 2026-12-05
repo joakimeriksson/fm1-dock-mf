@@ -39,7 +39,7 @@ class Base(unittest.TestCase):
         self.w.request()
         self.w.agents["builder"] = builder_writes(files)
         factory.do_builder(7, args())
-        self.assertEqual(self.roles(), ["builder"])
+        self.assertEqual(self.roles(), ["planner", "builder"])
         return self.prs()[0]["number"]
 
     def denied_rows(self):
@@ -137,7 +137,7 @@ class Issues(Base):
         self.w.comment(R, 7, MALLORY, f"{factory.SPEC_MARK}\n```toml\n{evil}```\n")   # later, by an outsider
         self.w.label(7, "agent-ready", MAINTAINER)
         factory.do_builder(7, args())
-        self.assertEqual(self.roles(), ["builder"])
+        self.assertEqual(self.roles(), ["planner", "builder"])
         self.assertEqual(self.w.files_of(F, "agent/tiny")[0].split("/")[1], "tiny")   # the operator's spec
         self.assertIsNone(self.w.head(F, "agent/evil"))
 
@@ -166,7 +166,7 @@ class Issues(Base):
         self.w.label(7, "agent-ready", MAINTAINER, remove=True)       # the operator reads it and approves again
         self.w.label(7, "agent-ready", MAINTAINER)
         factory.do_builder(7, args())
-        self.assertEqual(self.roles(), ["builder"])
+        self.assertEqual(self.roles(), ["planner", "builder"])
 
     def test_spec_edit_after_approval(self):
         self.w.request(edit_after=True)
@@ -228,7 +228,7 @@ class PullRequests(Base):
         factory.do_fixer(fork, args())
         self.assertIsNone(factory.authorized(factory.authorize_pr, F, fork, "reviewer"))
         self.assertTrue(factory.authorized(factory.authorize_pr, F, n0, "reviewer"))
-        self.assertEqual(self.roles(), ["builder"])
+        self.assertEqual(self.roles(), ["planner", "builder"])
 
     def test_fork_reviewed_only_with_a_grant(self):
         fork = self.w.fork_pr(F, "agent/x", {"modules/x/x.c": "int x;\n"})
@@ -277,7 +277,7 @@ class PullRequests(Base):
         self.assertEqual(factory.find_fixer({"agent_prs": factory.agent_prs()}), [])
         factory.do_fixer(n, args())
         factory.main(["run", "fixer", str(n)])
-        self.assertEqual(self.roles(), ["builder"])
+        self.assertEqual(self.roles(), ["planner", "builder"])
         factory.main(["authorize", str(n), "--role", "fixer"])        # the operator looked: this commit may be fixed
         self.assertEqual(factory.find_fixer({"agent_prs": factory.agent_prs()}), [n])
         self.w.push_as_someone(F, "agent/tiny", "modules/tiny/tiny.c", "BUG still\n")
@@ -293,7 +293,7 @@ class PullRequests(Base):
         self.assertEqual(self.w.ci(F, "agent/tiny"), "success")      # the fixer's commit is the factory's own
         self.assertEqual(factory.find_reviewer({}), [(F, n)])
         factory.do_reviewer((F, n), args())
-        self.assertEqual(self.roles(), ["builder", "fixer", "reviewer"])
+        self.assertEqual(self.roles(), ["planner", "builder", "fixer", "reviewer"])
         grants = {r.get("grant") for r in factory.ledger_rows() if r.get("phase") == "start"}
         self.assertEqual(len(grants), 1)                              # one job, one budget
 
@@ -306,8 +306,8 @@ class PullRequests(Base):
         self.w.ci(F, "agent/tiny")
         self.assertEqual(factory.find_fixer({"agent_prs": factory.agent_prs()}), [])   # $7 left < the fixer's $8
         factory.do_fixer(n, args())
-        self.assertEqual(self.roles(), ["builder"])
-        start = [r for r in factory.ledger_rows() if r.get("phase") == "start"][0]
+        self.assertEqual(self.roles(), ["planner", "builder"])
+        start = [r for r in factory.ledger_rows() if r.get("phase") == "start" and r["role"] == "builder"][0]
         self.assertEqual(start["cap_usd"], factory.BUDGET_USD["builder"])
 
     def test_approval_withdrawn_stops_the_job(self):
@@ -315,14 +315,14 @@ class PullRequests(Base):
         self.w.ci(F, "agent/tiny")
         self.w.label(7, "agent-ready", MAINTAINER, remove=True)
         factory.do_fixer(n, args())
-        self.assertEqual(self.roles(), ["builder"])
+        self.assertEqual(self.roles(), ["planner", "builder"])
 
     def test_needs_human_stops_a_pr(self):
         n = self.built(BUGGY)
         self.w.ci(F, "agent/tiny")
         self.w.prs[F][n]["labels"].add("needs-human")
         factory.do_fixer(n, args())
-        self.assertEqual(self.roles(), ["builder"])
+        self.assertEqual(self.roles(), ["planner", "builder"])
 
 
 class DirectCommands(Base):
@@ -342,7 +342,7 @@ class DirectCommands(Base):
         self.assertEqual(self.roles(), [])
         self.w.gh_user = MAINTAINER
         factory.main(["run", "builder", "0", "--spec", str(spec), "--dry-run"])
-        self.assertEqual(self.roles(), ["builder"])
+        self.assertEqual(self.roles(), ["planner", "builder"])
 
     def test_accept_and_authorize_need_an_operator(self):
         n = self.built()

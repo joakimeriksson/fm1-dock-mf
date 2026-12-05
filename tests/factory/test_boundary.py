@@ -73,7 +73,7 @@ class PostedText(Base):
         self.assertIn("needs-human", self.w.dock_issue(7)["labels"])
         self.assertFalse(any(KEY in t for t in self.posted()))
         self.build()                                                  # stopped: no second paid attempt
-        self.assertEqual(len(self.w.agent_calls), 1)
+        self.assertEqual([c["role"] for c in self.w.agent_calls], ["planner", "builder"])
 
     def test_fixer(self):
         self.w.request()
@@ -125,7 +125,8 @@ class ScopedEdits(Base):
         self.w.ci(F, "agent/tiny")
         self.w.agents["fixer"] = builder_writes(GOOD)
         factory.do_fixer(n, args())
-        for call in self.w.agent_calls:
+        self.assertEqual([c["role"] for c in self.w.agent_calls], ["planner", "builder", "fixer"])
+        for call in [c for c in self.w.agent_calls if c["role"] != "planner"]:
             root = call["cwd"].resolve()
             self.assertEqual(self.rules(call), [f"Edit(/{root}/modules/tiny/**)", f"Edit(/{root}/build/**)"],
                              call["role"])

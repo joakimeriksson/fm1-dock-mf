@@ -68,7 +68,8 @@ class World:
         self.next_num, self.next_id = 100, 5000
         self.loaded = set()
         self.fail = []                                  # [(predicate(args) -> bool, times)]
-        self.agents = {}                                # role -> fn(sandbox, prompt) -> (result dict, how)
+        self.agents = {"planner": lambda box, p: ({"result": PLAN, "total_cost_usd": 0.2, "num_turns": 6}, "ok")}
+        #                                                 role -> fn(sandbox, prompt) -> (result dict, how)
         self.agent_calls = []
         self.verify_ok = lambda module_dir: "BUG" not in "".join(
             p.read_text() for p in Path(module_dir).rglob("*.c"))
@@ -420,6 +421,7 @@ def builder_writes(files, cost=1.5, result="## TINY: a tiny synth\nFor the reque
     return fn
 
 
+PLAN = "# Plan: TINY\n\n## Approach\nA sine at 440 Hz.\n\n## Steps\n1. tiny.c, then the check.\n"
 GOOD = {"modules/tiny/module.cfg": "name = TINY\nversion = 1\n",
         "modules/tiny/tiny.c": "/* SPDX-License-Identifier: GPL-3.0-only */\nint tiny(void) { return 440; }\n"}
 BUGGY = dict(GOOD, **{"modules/tiny/tiny.c": "/* SPDX-License-Identifier: GPL-3.0-only */\n"

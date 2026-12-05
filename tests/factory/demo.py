@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""A MOCKED DEMONSTRATION of the factory's whole path, deterministic: a request, its spec, approval, a build that
+"""A MOCKED DEMONSTRATION of the factory's whole path, deterministic: a request, its spec, approval, a plan, a build that
 fails its check, a crash while publishing and the recovery, CI red, the fixer's repair, CI green, a review, and the
 maintainer's listening verdict on the exact commit. tools/factory.py runs for real; GitHub, Claude Code, the module
 check, CI and launchd are fakes (tests/factory/fakes.py); git runs for real on local bare repositories.
@@ -62,13 +62,16 @@ def main():
     w.agents["builder"] = builder_writes(BUGGY, cost=1.40)
     w.fail_when(lambda a: a[:2] == ("pr", "create"))
     out = quiet(factory.do_builder, 7, args())
-    step("4. the builder builds; the trusted check fails it; the push lands, then the dispatcher crashes before "
-         "the PR", out.startswith("crashed") and w.head(F, "agent/tiny") and not w.factory_prs())
+    step("4. the planner plans (PLAN.md, posted on the request); the builder follows it; the trusted check fails "
+         "it; the push lands, then the dispatcher crashes before the PR",
+         out.startswith("crashed") and w.head(F, "agent/tiny") and not w.factory_prs() and
+         w.show(F, "agent/tiny", "modules/tiny/PLAN.md") == fakes.PLAN and
+         any("factory:plan" in c["body"] for c in iss["comments"]))
     out = quiet(factory.do_builder, 7, args())
     prs = list(w.factory_prs().values())
     step("5. restarted: the branch is reconciled (built from this spec) and the PR opened, without a rebuild",
-         len(prs) == 1 and len(w.agent_calls) == 2, f"{F}#{prs[0]['number']}, agent runs so far: "
-         f"{len(w.agent_calls)} (triage, builder)")
+         len(prs) == 1 and len(w.agent_calls) == 3, f"{F}#{prs[0]['number']}, agent runs so far: "
+         f"{len(w.agent_calls)} (triage, planner, builder)")
     n = prs[0]["number"]
     step("6. CI is red on the PR's commit", w.ci(F, "agent/tiny") == "failure")
 
