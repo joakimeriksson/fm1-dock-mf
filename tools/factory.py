@@ -1408,8 +1408,14 @@ def publish_round(n, ap, a, job):
     fixes = sorted(labels_of(pr(FACTORY_REPO, num) or {}) & {f"fix-{i}" for i in range(1, FIX_TRIES + 1)})
     if fixes:
         label(FACTORY_REPO, "pr", num, a, remove=fixes)  # a new round: the fixer's tries start again
-    say(FACTORY_REPO, "pr", num, f"## Round {k}\n\n" + pr_body(job.get("body"), n, ap, job.get("verdict")), a,
-        mark=ROUND_BUILT_MARK.format(num, k))
+    body = pr_body(job.get("body"), n, ap, job.get("verdict"))
+    say(FACTORY_REPO, "pr", num, f"## Round {k}\n\n" + body, a, mark=ROUND_BUILT_MARK.format(num, k))
+    edit = ["pr", "edit", str(num), "-R", FACTORY_REPO, "--body", postable(
+        f"*Round {k} of {FACTORY_REPO}#{n}; earlier rounds' accounts are in this pull request's comments.*\n\n" + body)]
+    if a.dry_run:                                       # the description is this round's: what a reader judges
+        print(f"  (dry run) gh pr edit {num} --body (round {k}'s account)")
+    else:
+        S.gh(*edit)
     label(FACTORY_REPO, "issue", n, a, add=["agent-building"])
     say(FACTORY_REPO, "issue", n, f"Round {k} is on {FACTORY_REPO}#{num} (branch `{br}`), stacked onto round "
         f"{k - 1}'s commits.", a, mark=ROUND_BUILT_MARK.format(num, k))
