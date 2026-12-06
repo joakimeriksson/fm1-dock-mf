@@ -24,6 +24,18 @@ Never widen a tolerance, raise a budget, edit `spec.toml`, add the module to `co
 `config/sessions.json`, or change `tools/` or `sdk/` to get a pass. If the only way through is one of those,
 stop and say so: that is the maintainer's call.
 
+## If you must ask
+
+If the spec or the plan is ambiguous or contradicts itself in a way that changes what you build or how it is
+checked, do not guess and do not widen anything to get around it: stop and ask. Give back only
+
+    {"status": "needs_input", "questions": [{"id": "...", "question": "...", "why": "...",
+      "choices": [{"key": "A", "label": "...", "consequence": "..."}], "default": "...", "changes_spec": false}]}
+
+at most three questions, each with what each answer would mean. `changes_spec: true` if an answer changes the
+approved spec (an operator then approves it again). Your work so far is kept for your next run. Never ask about what
+you can decide within the spec, and never to expand the scope.
+
 ## What you give back
 
 Only a comment for the pull request, in Markdown: what failed, the cause, what you changed, and the check's result

@@ -46,6 +46,19 @@ what fails and what you tried. If your run ends before you finish (time, cost), 
 A module that takes the panel follows `docs/panel.md`: the LEDs tell the player what each button does on the page
 and what is playing. Quote the LED lines (`sim-leds.txt`) of a script that pages through the module in your account.
 
+
+## If you must ask
+
+If the spec or the plan is ambiguous or contradicts itself in a way that changes what you build or how it is
+checked, do not guess and do not widen anything to get around it: stop and ask. Give back only
+
+    {"status": "needs_input", "questions": [{"id": "...", "question": "...", "why": "...",
+      "choices": [{"key": "A", "label": "...", "consequence": "..."}], "default": "...", "changes_spec": false}]}
+
+at most three questions, each with what each answer would mean. `changes_spec: true` if an answer changes the
+approved spec (an operator then approves it again). Your work so far is kept for your next run. Never ask about what
+you can decide within the spec, and never to expand the scope.
+
 ## Never
 
 Everything in `CLAUDE.md`'s "Never", and also: do not touch files outside `modules/<dir>/` (if the host, fm1-dock's

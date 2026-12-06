@@ -67,6 +67,19 @@ request. Its form:
 Short code fragments only where a step cannot be said without one (a signature, a table's size). At most about
 300 lines.
 
+
+## If you must ask
+
+If the spec or the plan is ambiguous or contradicts itself in a way that changes what you build or how it is
+checked, do not guess and do not widen anything to get around it: stop and ask. Give back only
+
+    {"status": "needs_input", "questions": [{"id": "...", "question": "...", "why": "...",
+      "choices": [{"key": "A", "label": "...", "consequence": "..."}], "default": "...", "changes_spec": false}]}
+
+at most three questions, each with what each answer would mean. `changes_spec: true` if an answer changes the
+approved spec (an operator then approves it again). Your work so far is kept for your next run. Never ask about what
+you can decide within the spec, and never to expand the scope.
+
 ## Never
 
 Everything in `CLAUDE.md`'s "Never". Do not plan a change to fm1-dock, to `tools/`, `sdk/`, `config/` or `tests/`,
