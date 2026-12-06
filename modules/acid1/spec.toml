@@ -1,33 +1,34 @@
-# The spec the maintainer approved: joakimeriksson/fm1-dock-mf#8 round 3, comment 7447739577 (edited 2026-12-06T08:13:39Z), agent-ready by joakimeriksson 2026-12-06T08:13:43Z
-# sha256 of the TOML below: af210cb65450e2c7b88595ac7cb179ae88ce3c382c5b0a8d87f1caf84c0b7bd0
+# The spec the maintainer approved: joakimeriksson/fm1-dock-mf#8 round 4, comment 7454924947 (edited 2026-12-06T09:21:23Z), agent-ready by joakimeriksson 2026-12-06T09:23:43Z
+# sha256 of the TOML below: 82bad7e06a29fc61b97b3fef10542d5538d7d1ab85016bf46c82491f0ea49b87
 [module]
 name = "ACID1"
 dir = "acid1"
 kind = "module"
-base = "modules/acid1"     # this module as round 2 left it (PR #11, branch agent/acid1)
+base = "modules/acid1"     # this module as round 3 left it (PR #11, branch agent/acid1)
 
 [reference]
-what = "Roland TB-303 Bass Line (1981): one VCO (saw/square), 4-pole diode-ladder low-pass, decay envelope, accent and slide; 16-step patterns written by step entry, chained into tracks (track mode), clocked by its own tempo or DIN sync"
-source = "voice: ATEK303 as carried in fm1-dock modules/atek303 (animatek/FM1-Animatek 564b7a0), porting Open303 by Robin Schmidt; sequencer and track mode: TB-303 Owner's Manual (Roland, 1981), behaviour only, no code, no patterns"
-licence = "ATEK303 voice: GPL-3.0-or-later; Open303 parts: MIT; fastmath.h: MPL-2.0. The sequencer, the song mode and the factory patterns are new, GPL-3.0-only"
+what = "Roland TB-303 Bass Line (1981): one VCO (saw/square), 4-pole diode-ladder low-pass, decay envelope, accent and slide; 16-step patterns written by step entry, chained into tracks (track mode), clocked by its own tempo or DIN sync; its panel lights the step, the mode and the function in use"
+source = "voice: ATEK303 as carried in fm1-dock modules/atek303 (animatek/FM1-Animatek 564b7a0), porting Open303 by Robin Schmidt; sequencer, track mode and panel lights: TB-303 Owner's Manual (Roland, 1981), behaviour only, no code, no patterns; panel convention: the factory's docs/panel.md (in main)"
+licence = "ATEK303 voice: GPL-3.0-or-later; Open303 parts: MIT; fastmath.h: MPL-2.0. The sequencer, the song mode, the panel and the factory patterns are new, GPL-3.0-only"
 
 [budgets]                  # enforced: worst block in fm1-emu, RAM and .dock size
-cpu_worst_pct = 35         # unchanged: measured 32.9 % in fm1-emu, 51 % on the operator's FM-1; song mode is per-pattern-end work only
-ram_kib = 20               # unchanged: songs add under 64 B
-flash_kib = 80             # unchanged: song page, factory patterns and songs about 2-4 KiB
+cpu_worst_pct = 35         # unchanged: LED work is main-loop only
+ram_kib = 20               # unchanged: an LED cache of about 40 B
+flash_kib = 80             # unchanged: the LED tables and logic add about 1-2 KiB
 polyphony = 1
 
 [design]
 engine = "unchanged: atek303's voice (Open303), algorithmic only"
-extras = "unchanged"
-accent = "MIDI: velocity >= 100 is accented, as before. Panel keys (no force sensing, arriving as velocity 0) play as velocity 90, unaccented, as an unaccented step; the same holds for keys used to transpose a running pattern. A step's accent flag plays as 127, a plain step as 90"
-sequencer = "unchanged from round 2 (16 steps, note/octave/accent/slide, note/tie/rest, half-step gate)"
-transport = "unchanged; in EXT the header shows EXT only (no BPM figure, or the INT BPM visibly greyed), never 'EXT 125'"
-song = "a song is an ordered list of up to 16 pattern numbers (1-8), like the 303's track mode, e.g. 1-1-2-3-1-1-4-5. 4 songs. A SONG/PATTERN play mode on the sequencer page: in SONG, PLAY (or FA) starts the picked song at its first entry, step 1; each pattern plays its own length and then the next entry follows on the next step boundary, with no gap and no extra step; the song loops to its start at the end. FB continues from the entry and step where it stopped. Follows INT tempo or MIDI clock exactly as a pattern does; transpose works as in pattern play. Edited on the FM-1: a song-write page that picks the song, shows its entries and the cursor, and appends, overwrites, inserts or deletes an entry, and clears the song"
-factory = "on a fresh init (no valid record) slots 1-4 hold original acid lines, each different: (1) a driving 16th line, mostly notes, few rests; (2) slides and ties carrying the line; (3) octave jumps (DOWN/UP) and accents; (4) a sparser line with rests, free to choose. Slots 5-8 are empty. Song 1 is a demo song chaining them (e.g. 1-1-2-2-3-3-4-1); songs 2-4 are empty. Written for this module, not transcribed from a Roland manual, a record or any published pattern"
-patterns = "8 patterns and 4 songs in the module's own record (<= 240 B). New magic (ACD3); songs nibble-packed: 4 x (1 length byte + 8 bytes) = 36 B, about 220 B in all. A valid ACD2 record from round 2 is read for its knobs and patterns, with the demo song added (or, if the maintainer prefers, the songs left empty); a missing or corrupt record gives the factory content. Every field validated on load (entry 1-8, length 0-16)"
-startup = "the sequencer is stopped at init: nothing sounds until played"
-leds = "the note keys' LEDs show the position, as the 303's step LEDs: the 16 steps map to 16 consecutive note keys from F3 (HB_LED_KEY(0) .. HB_LED_KEY(15)). While a pattern or a song plays, the key of the step playing now is lit (1) and moves with each step; the other steps of the pattern glow (2) where they hold a note and are off for rests and steps past the pattern's length. In pattern write, the step under the cursor is lit and the others show as in play. Stopped and not writing: the LEDs the module had before (none, or the panel's own). Set from the main loop only (ui / draw), never from render(), and only when a step or the state changes; all off at release()"
+sequencer = "unchanged from round 3 (patterns, songs, transport, clock, record ACD3)"
+step_keys = "the 16 steps are the lower-row (white) keys: step 1 = F3 (key 0), then G3 A3 B3 C4 D4 E4 F4 G4 A4 B4 C5 D5 E5 F5 G5 = step 16 (keys 0 2 4 6 7 9 11 12 14 16 18 19 21 23 24 26). Playing (pattern or song): the playing step is lit (1), note and tie steps glow (2), rests and steps past the length are dark. In step write the cursor is lit, the others are as in play, and pressing a step key moves the cursor there"
+choose_keys = "where the keys choose a pattern (1-8: the SEQ page, pattern write, song write) or a song (1-4: the SEQ page in SONG mode, song write), the first 8 (or 4) lower-row keys glow and the chosen one is lit. Each page has one meaning per key, and the LEDs show it. Where the step display and the choice would clash (the SEQ page while playing), the builder picks one and the PR says which"
+pitch_entry = "the pitch pass may keep a chromatic octave for pitch (now C4..C5). Those keys glow, and the key of the step's current pitch is lit, so they read differently from the step keys. In the pitch pass a step is picked with SELECT only (the maintainer's answer); the PR shows it in the LED log. The upper row (black keys) outside the pitch octave carries DOWN, UP, ACCENT and SLIDE (and NOTE / TIE / REST in the time pass). Each glows where it works and is lit while it is set for the step. The existing button toggles (OCT-/OCT+/ENV/LFO) may stay as well"
+buttons = "every panel button the module handles glows on the page or in the mode where it acts, and is dark where it does nothing. It is lit while its state is on: PLAY while playing, REC while writing (pattern or song), the open page's button (SEQ), SEL in SONG mode, GLO with the EXT clock, FX on SQUARE if FX is a toggle, ENV/LFO while accent/slide are set in step write. OCT-/OCT+ may keep their LEDs for DOWN/UP in step write (with HB_F_PANEL the panel's buttons are the module's events: hb_module.h), lit while set; HOME is left alone"
+leds_rules = "set from the main loop only (ui / draw), never from render(), only on a change (a cache). Resent on a full redraw; all off at release()"
+led_log = "the harness writes every LED change to sim-leds.txt (sdk/host/hb_host_sim.c, docs/panel.md): no HB_SIM LED logging of the module's own. sim/leds_all.txt pages through every page and mode (play, SEQ in PATTERN and SONG, INT and EXT, playing and stopped, pattern write in both passes with cursor moves and toggles, song write, back to play, release). Its sim-leds.txt is quoted in the PR as what the maintainer will see"
+ties = "tie steps glow like note steps (a tie holds a note), and the PR says so (the round 3 review, point 3)"
+song_write_transport = "while the song-write page is open, MIDI Start and Continue (FA, FB) are ignored, so a song is never edited while it plays (the round 3 review, point 4)"
+mode_switch = "SEL's PATTERN/SONG switch takes effect only once the sequencer has stopped (running reads 0), never in the block between (the round 3 review, point 5)"
 
 [controls]                 # unchanged
 tuning = 3
@@ -57,76 +58,48 @@ peak_dbfs = -6.0
 db = 4
 
 [[targets]]
-what = "panel key velocity"
-value = "a panel key (velocity 0 from the host) plays unaccented: its peak is >= 3 dB under an accented MIDI note of the same pitch, and DECAY (CC 72) changes its length as for a velocity-90 MIDI note"
-tolerance = "-"
-source = "the operator's comment, point 1; the review on #11"
-
-[[targets]]
-what = "accented level from a fresh init, and OUT_GAIN"
-value = "the pull request states the accent peak report.json's accept[1] measures with OUT_GAIN 31 900, the figure measured with the plan's 22 800, and why the two differ (e.g. the -14.9 dBFS baseline was measured on another patch or with clamping)"
-tolerance = "accept[1]: -6 +-4 dBFS"
-source = "the operator's comment, point 4"
-
-[[targets]]
-what = "internal-tempo step timing, measured by a committed script"
-value = "sim/onsets.py (committed, runs on sim.wav from sim/seq_steps.txt) reports onset spacing and cumulative error in frames at 44 117.6 Hz; at 125 BPM 5294.1 frames a step"
-tolerance = "+-1 ms (44 frames) per step, no drift over 64 steps; the result is quoted in the pull request with the command"
-source = "round 2 target; the operator's comment, point 2"
-
-[[targets]]
-what = "EXT header"
-value = "with the clock source EXT, the screen header reads EXT and shows no active BPM figure (a shot in sim/seq_ext.txt or seq_write.txt shows it)"
-tolerance = "-"
-source = "the operator's comment, point 3"
-
-[[targets]]
-what = "key LEDs follow the step"
-value = "playing (pattern or song, INT or EXT): the lit key LED is the step being played, F3 = step 1; it changes once per step, on the step; rests and steps past the length are off, note steps glow; stop leaves no LED lit by the sequencer; a harness script records the LED calls and the pull request quotes them for 2 bars"
-tolerance = "the LED shows the step at most one main-loop pass (a block) late"
-source = "the operator's comment on #8: indicate the position with the key LEDs"
-
-[[targets]]
-what = "song chaining timing"
-value = "in a song, the first step of each next pattern starts exactly one step after the last step of the previous one (pattern lengths 16 and a shorter one, e.g. 12, in the test song); onsets measured by sim/onsets.py"
-tolerance = "+-1 ms, same as within a pattern; no gap, no doubled step"
-source = "TB-303 track mode: patterns follow without a break"
-
-[[targets]]
-what = "song under MIDI clock"
-value = "a song plays under F8 at 100 and 140 BPM; FA restarts the song at entry 1 step 1; FB continues from the entry where FC stopped it"
-tolerance = "a step starts within 1 block of its clock"
-source = "MIDI 1.0 realtime; round 2's clock target"
-
-[[targets]]
-what = "songs and patterns survive a power cycle"
-value = "8 patterns and 4 songs written, release(), init(): the same play, byte-identical pack; a corrupt record gives the factory content; a round 2 ACD2 record keeps its patterns"
+what = "button LEDs per page and mode"
+value = "for each page and mode, a table in the PR lists every button as dark, glowing or lit, with what it does there. The LED log of sim/leds_all.txt matches the table in every state. No button that acts on a page is dark there, and none that does nothing glows"
 tolerance = "exact"
-source = "the operator's comment, point 5"
+source = "the operator's comment on #8, round 4, point 1"
 
 [[targets]]
-what = "factory patterns are distinct and original"
-value = "slots 1-4 differ in feel as described in design.factory (counted: rests, slides+ties, octave changes and accents per pattern are listed in the pull request); none matches a published pattern"
+what = "steps on the white keys"
+value = "playing: exactly one lit key among keys 0 2 4 6 7 9 11 12 14 16 18 19 21 23 24 26, which is the step sounding, and it changes once per step. Note and tie steps glow, rests and steps past the length are dark, and no black key is lit by the step display. Step write: the cursor is lit, and a step key moves the cursor to it (seen in the log and a shot)"
+tolerance = "the LED shows the step at most one block late"
+source = "point 2; round 3's LED target, remapped"
+
+[[targets]]
+what = "pattern and song choice on the keys"
+value = "where a pattern (1-8) or a song (1-4) is chosen, those lower-row keys glow and the chosen one is lit. Pressing one chooses it; turning ALGORITHM moves the lit key"
+tolerance = "exact"
+source = "point 3"
+
+[[targets]]
+what = "pitch keys read apart from step keys"
+value = "in the pitch pass, the log shows the pitch keys and the step keys in different states. Upper-row toggles glow where they work and are lit while set"
 tolerance = "-"
-source = "the operator's comment, point 6"
+source = "point 4"
 
-# round 1's and round 2's other targets still hold: accent threshold for MIDI, accent >= 3 dB and brighter, decay 200-2000 ms, slide, resonance, tuning +-12 st, slide/tie/rest semantics, stop leaves nothing sounding
+[[targets]]
+what = "the LED log quoted"
+value = "the PR quotes sim-leds.txt from sim/leds_all.txt, a page per block, and the command that made it"
+tolerance = "-"
+source = "point 5"
 
-[[pieces]]
-what = "the demo song (song 1) played from a fresh init at 125 BPM INT through one full pass and back to entry 1, CC 74 swept 20 to 110, then stopped with a 5 s tail"
-shows = "four different acid lines in turn, chained without a gap or extra step; the slide line glides, the octave line jumps and punches on its accents; stop leaves nothing sounding"
-
-[[pieces]]
-what = "a song of patterns of lengths 16 and 12 under MIDI clock at 100 then 140 BPM, with Stop, Continue, then Start"
-shows = "the chain follows the clock, Continue resumes at the right entry and step, Start returns to entry 1"
+# round 1-3 targets still hold: accent threshold, decay, slide, resonance, tuning, panel key velocity 90, INT timing (onsets.py), song chaining and clock, power cycle (rec_test), factory patterns, stop leaves nothing sounding
 
 [[pieces]]
-what = "live panel keys with DECAY swept from minimum to maximum, then the same keys transposing a running pattern"
-shows = "the keys play unaccented and DECAY changes their length; transposing still works"
+what = "sim/leds_all.txt: a walk through every page and mode, playing the demo song and a pattern, and writing a step in both passes"
+shows = "(read from the LED log) at every moment it is clear which buttons and keys do something and which state is on"
 
 [[pieces]]
-what = "round 1's and round 2's pieces, unchanged"
-shows = "the voice and pattern play are unchanged by this round"
+what = "sim/piece4.txt (missing in round 3): the test song of patterns of 16 and 12 steps under MIDI clock at 100 then 140 BPM, with Stop, Continue, then Start"
+shows = "the chain follows the clock, Continue resumes at the right entry and step, Start returns to entry 1 (the round 3 review, point 2)"
+
+[[pieces]]
+what = "round 1's, 2's and 3's pieces, unchanged"
+shows = "the voice, pattern and song play are unchanged by this round"
 
 [budget]
 usd = 45

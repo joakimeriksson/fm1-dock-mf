@@ -1,192 +1,211 @@
-# Plan: ACID1, round 3
+# Plan: ACID1, round 4
 
 ## Approach
-The voice (`dsp/`, ATEK303/Open303) and round 2's pattern engine stay as they are. The `seq.c`/`seq.h` engine (plain C, no host calls) gains a track mode: 4 songs of up to 16 entries, a PATTERN/SONG play mode, and a single shared rule for which pattern comes after the current one, so the chain moves on at the step boundary with no gap. The settings record goes to a new `ACD3` format (about 222 B). It is still read from round 2's `ACD2` and round 1's `ACD1`. Its pack/unpack moves into plain C so that a host-side test can check a "power cycle". Factory content (patterns 1-4 and a demo song 1) is written by a new `seq_factory()`. The wrapper `acid1_module.c` gets four changes: panel keys at velocity 90, an EXT header with no BPM, a song-write page, and the note-key LEDs showing the step. A committed `sim/onsets.py` measures step timing. Nothing in `dsp/` changes.
+This round is all in the wrapper. The voice (`dsp/`, ATEK303/Open303) does not change. The sequencer engine (`seq.c`/`seq.h`) keeps round 3's patterns, songs, transport, clock and `ACD3` record. All the work is in `acid1_module.c`:
+- The key LEDs move from keys 0..15 to the 16 lower-row keys (`STEP_KEY`).
+- The keys get one meaning per page and state, and the LEDs show it.
+- Button LEDs get three states (off, glow, lit), each sent only when it changes.
+- The module's own `HB_SIM` LED log goes, because the harness's `sim-leds.txt` replaces it.
+- Three review fixes: the SEL mode switch is applied in the interrupt after the stop, song write ignores MIDI Start/Continue (FA/FB), and `release()` turns everything off.
+
+Two new scripts, `sim/leds_all.txt` and `sim/piece4.txt`, are added. Round 1-3 scripts that type into the write pages are remapped to the new keys, and their step logs must come out identical.
 
 ## Files
-- `modules/acid1/module.cfg`: `version = 3`. Everything else is unchanged: `sources = dsp/acid_voice.c` (the top-level `*.c` are built without being named), `includes = dsp`, `cflags = -mcpu=r3 -mfprev1 -ffp-contract=off -Os`, the voice `-O2`, and `kind = module`. **Never commit `-DAC_PROBE`**.
-- `modules/acid1/dsp/*`: unchanged. The headers stay GPL-3.0-or-later / MIT / MPL-2.0.
-- `modules/acid1/seq.h`, `seq.c`: changed, and still `/* SPDX-License-Identifier: GPL-3.0-only */`. New in `seq_t`:
-  - `uint8_t song[4][16]` holds pattern indices 0..7 in RAM. `uint8_t song_len[4]` is 0..16.
-  - `uint8_t mode` (`SEQ_MPAT`/`SEQ_MSONG`) and `uint8_t song_pick` are written by the main loop, only while stopped.
-  - `uint8_t song_cur, entry` belong to the audio interrupt.
-  - `volatile uint16_t pos`: `cur << 8 | step` of the step sounding. It is written as one halfword in `do_step`, before `cur` switches at a wrap, and replaces the main loop's use of `shown` + `cur`, which can disagree at a pattern boundary.
-
-  New or changed functions:
-  - `static uint32_t follow(const seq_t*)`: the pattern after the current one. In PATTERN mode it is `next`. In SONG mode it is `song[song_cur][(entry+1) % song_len[song_cur]]`.
-  - `do_step`: on a wrap, take `np` from `follow()`, and in SONG mode advance `entry`. This keeps the tie/slide lookahead across the boundary correct.
-  - `seq_start`:
-    - SONG mode from the top: `song_cur = song_pick`, `entry = 0`, `step = 0`, `cur = song[song_cur][0]`.
-    - SONG mode, continue: keep `entry`, `cur` and `step`, and do not reload `cur` from `next`.
-    - If `song_len == 0`, it does not start.
-    - PATTERN mode is as before.
-  - `void seq_factory(seq_t*)` replaces `seq_demo`. It writes 4 original patterns and song 1 = 1-1-2-2-3-3-4-1. Slots 5-8 and songs 2-4 are empty.
-  - Record functions, all plain C:
-    - `#define SEQ_REC3_SIZE (4+9+171+36+2)` = 222 B.
-    - `int seq_rec_unpack(seq_t*, uint8_t v[9], const uint8_t *rec, uint32_t n)` accepts `ACD3` (n = 222) or `ACD2` (n = 184; the knobs and patterns, with the demo song added). It validates every field: knobs ≤ 127, BPM, src, pattern < 8, len 1-16, key ≤ 12, octave ≤ 2, time ≤ 2, song length 0-16, entry nibbles 1-8, mode ≤ 1, and song pick < 4. It changes nothing unless all of them are good.
-    - `void seq_rec_pack(const seq_t*, const uint8_t v[9], uint8_t *rec)`.
-    - Songs are stored as 4 × (length byte + 8 bytes of nibbles, value 1-8), then mode and song pick.
-- `modules/acid1/acid1_module.c`: changed, still GPL-3.0-only. It changes in these places:
-  - `key_down`;
-  - the header in `draw`;
-  - `enc`/`ui` for the SEQ page's mode and song;
-  - the new `PG_SONGW`;
-  - `draw_strip` (from `pos`);
-  - the new `key_leds()`;
-  - `save_record`/`load_record` (through `seq_rec_*`);
-  - `init` and `release`;
-  - the header comment, which must cover every new control.
-- `modules/acid1/sim/onsets.py`: new, `# SPDX-License-Identifier: GPL-3.0-only`, standard library only (`wave`, `struct`, `argparse`).
-  - It reads a `sim.wav`. Handle the sample width the header gives; check `hb_host_sim.c`'s `wav_header`.
-  - It finds the onsets: a short-window RMS (32 frames) rising more than 10 dB over the window before it, with a hold-off of half a step.
-  - For each onset it prints the frame, the spacing, the error against a grid, and a rough frequency from zero crossings over the first 2048 frames.
-  - The grid is `--bpm B` (frames a step = 44117.647·15/B), anchored at `--start-ms` or at the first onset; it can be piecewise with `--bpm2 B --at-ms T`.
-  - It summarises the mean spacing, the worst |error| in frames and ms, the drift (the last onset's error minus the first's), and the onset count. It exits non-zero if the worst error is over `--tol` frames (default 44).
-- `modules/acid1/sim/rec_test.c`: new, GPL-3.0-only, a host-side test of `seq.c` alone. Build it with `cc -fsanitize=address,undefined -I modules/acid1 modules/acid1/sim/rec_test.c modules/acid1/seq.c -o build/rec_test`, in Docker `gcc:14` on a Mac. It checks:
-  - that 8 random valid patterns and 4 songs survive pack → unpack → pack byte for byte;
-  - that each corrupted field (an entry nibble of 0 or 9, a length of 17, a key of 13, a time of 3, a bad magic) is refused and changes nothing;
-  - that a hand-built `ACD2` record keeps its patterns and knobs and gains the demo song;
-  - that `seq_factory` gives 4 distinct non-empty patterns. It prints each pattern's counts of rests, slides + ties, octave changes and accents for the pull request.
-- New scripts in `modules/acid1/sim/` (described under Steps): `keys.txt`, `song_int.txt`, `song_ext.txt`, `song_write.txt`, `leds.txt`, `piece3.txt`, `piece4.txt`, `piece5.txt`. `seq_steps.txt` gets an all-NOTE test pattern written through the panel, for `onsets.py`, if it does not have one already. All of round 1's and round 2's scripts stay and must still run.
+- `modules/acid1/module.cfg`: change only `version = 4`. Sources, includes, `cflags` (`-mcpu=r3 -mfprev1 -ffp-contract=off -Os`, the voice `-O2`) and `kind = module` stay as they are. Never commit `-DAC_PROBE`.
+- `modules/acid1/dsp/*`: unchanged. The licences stay GPL-3.0-or-later, MIT and MPL-2.0.
+- `modules/acid1/seq.c`, `seq.h`: unchanged. The mode switch is fixed in the wrapper (below), so `seq.h`'s comment "`mode` (the main loop's, while stopped)" stays true: the interrupt writes `mode` only in the same event that stops the sequencer. If the builder does touch them, they stay GPL-3.0-only.
+- `modules/acid1/acid1_module.c` (GPL-3.0-only): changed in these places.
+  - **New tables:**
+    - `static const uint8_t STEP_KEY[16] = {0,2,4,6,7,9,11,12,14,16,18,19,21,23,24,26};`
+    - `static int step_of_key(uint32_t k)`: the step 0..15, or -1 for an upper-row key.
+    - The upper-row functions as named constants. Pitch pass: `K_DOWN 1` (F#3), `K_UP 3` (G#3), `K_ACC 20` (C#5), `K_SLD 22` (D#5). Time pass: `K_NOTE 1`, `K_TIE 3`, `K_REST 5`. Keys 5 and 25 do nothing in the pitch pass; 8..17 and 20..25 do nothing in the time pass.
+  - **`key_down`**, one meaning per key on each page:
+    - **Play page:** keys play notes, or transpose while the sequencer runs. Unchanged.
+    - **SEQ page, EDIT not needed:** the first 8 step keys pick pattern 1-8 (`seq.next`) in PATTERN mode. The first 4 pick song 1-4 (`song_pick`) in SONG mode. Every other key does nothing. Notes are no longer played from this page.
+    - **Pattern write, pitch pass, EDIT held:** the first 8 step keys pick the pattern to write (as ALGORITHM does). The cursor goes to 0, as on ALGORITHM.
+    - **Pattern write, pitch pass, EDIT not held:**
+      - keys 7..19 write the pitch, as before;
+      - `K_DOWN` and `K_UP` toggle `woct`, as OCT-/OCT+ do;
+      - `K_ACC` toggles `wacc` and `K_SLD` toggles `wsld`;
+      - every other key does nothing. Steps are picked with SELECT only (the maintainer's answer).
+    - **Pattern write, time pass, EDIT held:** the first 8 step keys pick the pattern, as in the pitch pass.
+    - **Pattern write, time pass, EDIT not held:**
+      - a step key moves `wcur` to that step, if it is under `len`; a step past the length does nothing;
+      - `K_NOTE`, `K_TIE` and `K_REST` set the time at `wcur`, then call `w_next()`.
+      - These replace C4, D4 and E4.
+    - **Song write, EDIT not held:** the first 8 step keys write pattern 1-8 at `scur`. This is round 3's logic, with `k-7` replaced by the step index.
+    - **Song write, EDIT held:** the first 4 step keys pick song 1-4, with `scur = 0`. EDIT + LFO still clears the song.
+    - `key_up` releases only what `key_held` recorded. The toggles and choices never set it.
+  - **`ui`, buttons:**
+    - OCT-/OCT+ act only on the play page and in the pitch pass.
+    - ENV/LFO act only in the pitch pass and in song write.
+    - GLO acts only on the SEQ page.
+    - SEL acts only on the SEQ page, and now posts `EV_MODE` instead of writing `seq.mode` itself (see the mode switch below).
+    - In the time pass, OCT-/OCT+/ENV/LFO do nothing, so they do not leave toggles waiting for the next pitch pass.
+  - **The mode switch** (review point 5):
+    - Add `EV_MODE` to the event enum. `take()` handles `EV_MODE` as `seq_stop(&seq); seq.mode = b;`.
+    - The main loop keeps `mode_want` (used for the screen and the SEQ page's key meaning until the event is taken, at most one block later).
+    - Because the event goes through the ring, a PLAY pressed after SEL runs after the switch, and `do_step` never sees a mode change while `running` is 1.
+    - Optional, and the PR says so if done: the same change for GLO's `src` (`EV_SRC`).
+  - **`midi()`** (review point 4): FA and FB return without action while `VR(page) == PG_SONGW`. FC and F8 are unchanged.
+  - **`lights()` is replaced by `btn_leds(running)`:**
+    - It computes `uint8_t want[14]` from the page table under *The spec* and keeps a cache `btn_led[14]` (0xFF means unknown).
+    - It calls `H->led(id, want)` only where the cache differs. It never touches `HB_BTN_HOME`. SAVE stays dark.
+  - **`key_leds(running, pos)` becomes `keys_want()` + send:**
+    - It fills `uint8_t want[27]` and keeps a cache `key_led[27]`.
+    - The rules for what each key shows are under *The spec* (`design.step_keys` / `choose_keys` / `pitch_entry`).
+    - The `#ifdef HB_SIM` "acid1 leds" log and the "release: all off" log are removed. `sim_step` and the header log stay: they are not LED logs.
+  - **`draw(full)`:** a full redraw resets both caches to 0xFF.
+  - **`release()`:** all 27 key LEDs and the 13 buttons the module drives go to 0 (HOME is not touched), and the caches are reset.
+  - **The header comment:** rewritten for the new keys (time pass on the upper row, song-write keys, EDIT on the write pages, SEQ-page keys) and for the LEDs.
+  - **The help lines:**
+    - `"PITCH C4-C5 F#3 DN G#3 UP C#5 ACC D#5 SLD"` (or as short as fits);
+    - `"STEP KEYS  F#3 NOTE G#3 TIE A#3 REST"`;
+    - `"KEYS 1-8 PAT  EDIT+KEY SONG"`.
+    - Check the widths with `H->text_w` under `HB_SIM`, as the header already is.
+- `modules/acid1/sim/leds_all.txt`: new. A walk through every page and mode; see Steps 4-6.
+- `modules/acid1/sim/piece4.txt`: new. Round 3's missing piece: the test song under MIDI clock at 100 then 140 BPM, with Stop, Continue, then Start. Start from `song_ext.txt`.
+- Round 1-3 scripts:
+  - Every script that enters data through the write pages is remapped:
+    - time pass: `kd 7/9/11` → `kd 1/3/5`;
+    - song write: `kd 7..14` → `kd 0 2 4 6 7 9 11 12`;
+    - any `kd` on the SEQ page is replaced by its meaning now, or removed.
+  - Likely affected: `seq_write.txt`, `seq_steps.txt`, `song_write.txt`, `song_int.txt`, `song_ext.txt`, `piece3.txt`, `leds.txt`. The builder greps all of `sim/*.txt` for `kd`.
+  - Round 3's `leds.txt` is kept but superseded. Say so in its first comment line, or remove it, and say which in the PR.
 - `spec.toml`, `PLAN.md`: the dispatcher's. Not edited.
 
 ## The spec, point by point
-- **cpu_worst_pct 35** (measured at 32.9 % in round 2):
-  - Song mode adds one `follow()` call per step and one compare per wrap, all in the interrupt; under 0.1 % (estimated).
-  - The key LEDs are main-loop work.
-  - Checked by the fm1-emu worst block in `report.json`, compared with the baseline from step 1.
-- **ram_kib 20**: songs 4×17 B, the record buffer +38 B, the LED cache 16 B and a few bytes of state, about +140 B (estimated). Checked by `report.json`'s RAM.
-- **flash_kib 80**: about +3-5 KiB in all (estimated). The parts:
-  - the song engine and record about 1 KiB;
-  - the song page and screen about 2-3 KiB;
-  - the factory patterns 4×33 B;
-  - LED code about 0.3 KiB.
+- **cpu_worst_pct 35:** `render()` gains nothing per frame. There is one more event kind in `take()`, and one compare in `midi()` for FA/FB. All LED work runs in `draw()` (main loop). Estimated change: under 0.1 %. Checked by the worst block in fm1-emu in `report.json`, against step 1's baseline.
+- **ram_kib 20:** about +45 B, estimated: the caches (14 + 27 B), `mode_want`, and `key_led` growing from 16 to 27. Checked by RAM in `report.json`.
+- **flash_kib 80:** about +1-1.5 KiB for the LED tables and logic, estimated. Removing the `HB_SIM` log saves nothing in the `.dock` (it was sim-only). Checked by the `.dock` size in `report.json`, against step 1.
+- **polyphony 1, design.engine, controls (CC 3, 5, 70-72, 74-77), accept[0] (A3 220 Hz ±5 ct), accept[1] (-6 ±4 dBFS):** unchanged code paths. Checked by `report.json`'s accept entries, which must be equal to step 1's figures to 0.1 ct / 0.1 dB.
+- **design.sequencer:** unchanged engine. Checked by diffing the `acid1 step f=… p=… n=…` lines that round 1-3 scripts print, baseline (step 1) against the final run. They must be identical, with the remapped scripts entering the same data.
+- **design.step_keys and targets "steps on the white keys":**
+  - Play page while running: read `pos` once, giving `p = pos>>8` and `s = pos&15`.
+  - `STEP_KEY[s]` is lit (1). Steps `i < len` that are NOTE or TIE glow (2). Rests and steps past the length are dark (0).
+  - All 11 upper-row keys are 0.
+  - Time pass: the same over `wpat()`, with `wcur` lit.
+  - Play page stopped: all keys 0.
+  - Ties glow like notes, because a tie holds a note; the PR says so (review point 3).
+  - Checked in `sim-leds.txt`: each step gives exactly one `K<n> 1` from the 16, and the previous one goes to 2 or 0.
+  - Lateness: compare each `acid1 step f=` frame (in ms = f/44.1) with the `K… 1` line's ms. See Risks: the harness draws every 4 blocks.
+  - A `shot` in the time pass after `kd 14` shows the cursor on step 9.
+- **design.choose_keys and targets "pattern and song choice":**
+  - The keys show the choice in four places:
+    - **SEQ page, PATTERN mode:** `STEP_KEY[0..7]` glow, and `STEP_KEY[seq.next]` is lit.
+    - **SEQ page, SONG mode:** `STEP_KEY[0..3]` glow, and `STEP_KEY[mode_want==SONG ? song_pick]` is lit.
+    - **Pattern write, EDIT held:** the pattern 1-8.
+    - **Song write:** EDIT held shows the song 1-4. Without EDIT, the keys show patterns 1-8 with the pattern at `scur` lit, or none lit at `+`.
+  - **The clash the spec leaves to the builder:** the SEQ page keeps the choice while playing, so each key has one meaning there. The step display belongs to the play page. The PR says this.
+  - Pattern write uses EDIT held for the choice, because its keys are steps or pitches. The PR says this too, as how "pattern write" meets the choice point without a clash.
+  - In every state, ALGORITHM moves the lit key: `seq.next` or `song_pick`.
+  - Checked in `leds_all.txt`: `enc 1 1` then `kd 4` (pattern 3), and the lit line moves each time.
+- **design.pitch_entry and targets "pitch keys read apart":**
+  - Pitch pass: keys 7..19 glow, and `7 + SEQ_KEY(pitch[wcur])` is lit.
+  - The lower-row step keys outside the octave (0 2 4 6 21 23 24 26) are dark: they do nothing in this pass.
+  - `K_DOWN`, `K_UP`, `K_ACC` and `K_SLD` glow, and are lit while `woct==0`, `woct==2`, `wacc` or `wsld` is set.
+  - These are the toggles waiting for the step at the cursor. As before, they are cleared after each write. The PR says "set for the step" means this.
+  - Time pass: `K_NOTE`, `K_TIE` and `K_REST` glow, and the cursor step's time is lit.
+  - OCT-/OCT+/ENV/LFO mirror the same pitch-pass toggles.
+  - Checked in `sim-leds.txt` (pitch pass): K7..K19 at 2 or 1, and K0, K2, K4, K6, K21… at 0.
+- **design.buttons and targets "button LEDs per page and mode":** 0 is dark, 2 glows, 1 is lit. This table goes into the PR, and `btn_leds` implements exactly this:
 
-  Checked by the `.dock` size in `report.json`, compared with step 1's figure.
-- **polyphony 1**: unchanged (one `ac_voice_t`).
-- **design.engine / extras**: no change to `dsp/`. Checked by round 1's and round 2's scripts and pieces, which must sound the same.
-- **design.accent**:
-  - In `key_down`, outside write mode, use `post(EV_ON, n, arg > 0 ? (uint32_t)arg : 90u)`. Today a key arriving as velocity 0 plays at 100, which is accented. A sensed key keeps its own velocity.
-  - Write-mode audition stays at 90/127.
-  - Transposing keys never reach the note stack.
-  - MIDI is unchanged: `vel >= 100` is accented.
-  - Steps are unchanged: the accent flag plays as 127, a plain step as 90.
+  | Button | Play page | SEQ page | Write, pitch pass | Write, time pass | Song write |
+  | --- | --- | --- | --- | --- | --- |
+  | FX (saw/square) | 2, 1 on SQUARE | same | same | same | same |
+  | ARP (all off, stop) | 2 | 2 | 2 | 2 | 2 |
+  | PLAY | 2, 1 running | 2, 1 running | 2 | 2 | 2 |
+  | REC | 2 | 2 | 1 | 1 | 1 |
+  | SEQ | 2 | 1 | 2 (pass) | 1 (time pass) | 2 (back) |
+  | SEL | 0 | 2, 1 SONG | 0 | 0 | 0 |
+  | GLO | 0 | 2, 1 EXT | 0 | 0 | 0 |
+  | OCT- / OCT+ | 2, 1 shifted | 0 | 2, 1 DN / UP set | 0 | 0 |
+  | ENV / LFO | 0 | 0 | 2, 1 ACC / SLD set | 0 | 2 (insert / delete) |
+  | EDIT | 2, 1 held (EXTRAS) | 0 | 2, 1 held (choice) | 2, 1 held | 2, 1 held (song, clear) |
+  | SAVE | 0 | 0 | 0 | 0 | 0 |
+  | HOME | not touched | | | | |
 
-  Checked by `sim/keys.txt` (the panel-key target).
-- **design.sequencer**: unchanged. Checked by round 2's `seq_steps.txt` and `seq_write.txt`, unchanged in outcome.
-- **design.transport, EXT header**:
-  - In `draw()`, the header text is `"EXT"` plus the state when `src == SEQ_EXT`, with no BPM.
-  - It is `"INT 125"` in INT.
-  - In SONG mode it adds `" S<n>"`.
-
-  Checked by a `shot` in `seq_ext.txt` and `song_ext.txt`, quoted in the pull request.
-- **design.song**:
-  - **SEQ page**:
-    - SEL (`HB_BTN_SEL`, unused so far) toggles PATTERN/SONG. It stops the sequencer first, as GLO does.
-    - In SONG mode, ALGORITHM picks the song (1-4); it takes effect at the next start. In PATTERN mode it picks the pattern, as before.
-    - PLAY or FA starts from entry 1 step 1. FB continues from the entry and step where it stopped.
-  - **Chaining**: `do_step` and `follow()`, so the next pattern's step 1 falls on the next step boundary, with the same grid and Q16 accumulator.
-  - **Looping**: the entry wraps modulo `song_len`.
-  - **Clock and transpose**: unchanged paths.
-  - **Song-write page `PG_SONGW`**:
-    - Entering:
-      - REC on the SEQ page in SONG mode enters it. Elsewhere REC enters pattern write, as before.
-      - Entering stops the sequencer.
-      - REC or SEQ leaves it.
-    - Editing:
-      - SELECT moves the cursor over 0..len, where position len is the append slot, shown as `+`.
-      - ALGORITHM picks the song.
-      - Keys 7..14 (C4..G4) write patterns 1..8 at the cursor. They overwrite, or append at `+` if len < 16, and the cursor moves on.
-      - ENV inserts a copy of the entry at the cursor (1 at `+`).
-      - LFO deletes the entry at the cursor.
-      - EDIT held + LFO clears the song.
-    - Screen:
-      - The strip shows the entries as digits, with the cursor in red.
-      - The info line reads `SONG n  E<cur+1>/<len>  PAT p`.
-      - The help line lists the keys.
-
-  Checked by `song_write.txt` (`shot`s), `song_int.txt` and `song_ext.txt`.
-- **design.factory**: `seq_factory()`, new data written for this module. The four lines:
-  - (1) a 16th line, 14-16 NOTE steps, at most 1 rest;
-  - (2) at least 6 slides + ties;
-  - (3) at least 4 octave changes (DN/UP) and at least 5 accents;
-  - (4) at least 5 rests.
-
-  Each is in a different key area or rhythm, so no two are alike. Song 1 is 1-1-2-2-3-3-4-1. Checked by `rec_test`'s counts (listed in the pull request) and piece 3 by ear.
-- **design.patterns**: `ACD3`, 222 B ≤ 240. `load_record` tries, in order:
-  1. `H->load(rec, 222)` with magic `ACD3`;
-  2. then `H->load(rec, 184)` with magic `ACD2`, which keeps its patterns and knobs and adds the demo song (the spec's first choice; the pull request says so);
-  3. then round 1's `ACD1` knobs;
-  4. else the factory content.
-
-  The sim's `h_load` requires the exact size, hence the separate loads. Every field is validated in `seq_rec_unpack`. Checked by `rec_test`.
-- **design.startup**: `running = 0` at init. Checked by the behaviour levels and accept[1].
-- **design.leds**:
-  - `key_leds()` is called from `draw()` only, and computes 16 states:
-    - While running: read `pos` once, giving pattern `p = pos >> 8` and step `s = pos & 15`. Key `s` is 1. A step `i < len` that is NOTE or TIE is 2 (a TIE holds a note; the pull request says so). Rests and steps past the length are 0.
-    - In pattern write: the same over `wpat()`, with `wcur` as 1.
-    - Otherwise: all 0. This includes song write.
-  - `H->led(HB_LED_KEY(i), st)` is called only where a state differs from the cache `key_led[16]`.
-  - `release()` sets all 16 to 0 and resets the cache. The LED cache is reset on `full` redraw as well.
-  - Under `#ifdef HB_SIM` (which hbsim defines), each change also goes to `H->log_u32("acid1 leds ", ms<<16 | lit<<8 ...)`. Equivalently, log one line per change with the lit step and the glow mask, so a script can record them. The sim's own `h_led` is a stub, and `sdk/` is not changed.
-
-  Checked by `leds.txt`: 2 bars quoted from its log in the pull request.
-- **controls** (CC 3, 5, 70-72, 74-77): unchanged.
-- **accept[0] pitch** (A3 220 Hz ±5 cents): the voice is unchanged. Checked by `report.json` accept[0].
-- **accept[1] level** (-6 ±4 dBFS, velocity 127, fresh init): OUT_GAIN stays at 31 900. Checked by `report.json` accept[1].
-- **target, panel key velocity**: `sim/keys.txt` covers it:
-  - `on 45 127` / `off`, then the same pitch from a key: `kd 4` with OCT- once, since key k plays `53+12·oct+k`.
-  - It is played with DECAY (CC 72) at 0 and again at 127.
-  - `on 45 90` is played at both DECAY settings as well.
-
-  The pull request quotes the peaks from `sim.json` per phase: the key must be ≥ 3 dB under the accent. It also quotes the tail lengths (to -40 dB) from the WAV; the key's lengths must match velocity 90's.
-- **target, OUT_GAIN**: in step 1, run accept[1] with 31 900 (committed) and with a temporary 22 800 (not committed; output kept in a copy of `build/check`). The pull request gives both figures (the ratio predicts -2.9 dB) and explains the -14.9 dBFS baseline. Find it in round 2's pull request and scripts (another patch, plain velocity, or a different measure) and say which; if it cannot be found, say so.
-- **target, INT timing**: run `onsets.py --bpm 125` on the `seq_steps.txt` run over 64 steps. Required: worst |error| ≤ 44 frames and drift ≤ 44. The pull request quotes the command and its summary.
-- **target, song chaining**: `song_int.txt` sets up and plays the test song:
-  - pattern 5 is written at length 12, all NOTE, an octave up;
-  - pattern 6 at length 16, all NOTE, low;
-  - song 2 = 6-5-6-5, played in SONG mode at 125 INT for 2 passes.
-
-  `onsets.py` checks it: a uniform grid, 112 onsets, and the frequency column switching low/high exactly at 16/12-step boundaries.
-- **target, song under clock**: `song_ext.txt` uses EXT, song 2, `clk 100`, `rt 250`, `clk 140` mid-way, `rt 252`, `rt 251` (resumes at the right entry, seen in the frequency column and in a `shot`), then `rt 250` (back to entry 1). `onsets.py` runs with `--tol 256` (one block) against the clock grid.
-- **target, power cycle**: `rec_test` checks it, since a script cannot re-init the sim. It covers byte-identical repacking, corrupt records → factory content, and an ACD2 record keeping its patterns. The pull request says this is measured by `rec_test`, not by the harness.
+  In the play page, "running" includes a song playing. Checked by comparing `sim-leds.txt` of `leds_all.txt` with the table state by state. The phase names in the script give the states.
+- **design.leds_rules:**
+  - LEDs are set from `draw()` only, and only on a change.
+  - They are sent again on `draw(1)`. All are off at `release()`.
+  - Checked: no ` audio` and no ` bad` lines in `sim-leds.txt`, and the check's LED warnings in `report.json` are none. The last lines of the log, at the `end` time, show every lit or glowing id going to 0.
+- **design.led_log:**
+  - The harness's `sim-leds.txt` is the only LED record, so the module's `acid1 leds` log is removed.
+  - The PR quotes the log of `hbsim.py modules/acid1 modules/acid1/sim/leds_all.txt --out build/hbsim`, one block per phase.
+- **design.song_write_transport:** FA and FB are ignored in `PG_SONGW`. Checked in `leds_all.txt`: `rt 250` and `rt 251` while in song write give no `acid1 step` lines, and PLAY stays at 2.
+- **design.mode_switch:** `EV_MODE` stops and switches in one `take()`. Checked in `leds_all.txt`: SEL while playing, then the step lines stop, with no step line in the other mode before PLAY. Also checked by reading the code: no main-loop write to `seq.mode` remains. `grep 'seq.mode =' acid1_module.c` must show only `take()`.
+- **design.ties:** covered under step_keys above.
+- **Pieces:**
+  - **`leds_all.txt`** plays the demo song and a pattern and writes a step in both passes: see Steps.
+  - **`piece4.txt`:** EXT clock, song 2 = 6-5-6-5 (pattern 5: 12 steps, all NOTE, an octave up; pattern 6: 16 steps, all NOTE, low).
+    - It runs `clk 100`, `rt 250`, `clk 140` halfway, `rt 252`, `rt 251`, then later `rt 252`, `rt 250`.
+    - Checked by `onsets.py --tol 256` on its `sim.wav`, and by its `acid1 step` lines: after `rt 251` the next `p=` and step continue the stopped entry; after `rt 250` it is `p=6.1`.
+  - **Round 1-3 pieces:** rerun, and their step logs and `sim.json` peaks compared with step 1.
+- **Round 1-3 targets** (accent threshold, decay, slide, resonance, tuning, panel key velocity 90, INT timing, song chaining and clock, power cycle, factory patterns, stop leaves nothing sounding):
+  - Their scripts run again: `keys.txt`, `onsets.py` on `seq_steps`/`song_int`/`song_ext`, `power.txt`, `targets1/2.txt`.
+  - `rec_test`: `cc -fsanitize=address,undefined -I modules/acid1 modules/acid1/sim/rec_test.c modules/acid1/seq.c -o build/rec_test`, in Docker `gcc:14` on a Mac.
+  - Every figure must be unchanged from step 1.
 
 ## Steps
-1. **Baseline.** Run `check_module.py` on round 2 unchanged. Note CPU, RAM, `.dock` size and accept[0]/[1]. Then do the OUT_GAIN 22 800 measurement and revert it. (then: `check_module.py`)
-2. **Panel velocity 90 and the EXT header.** Write `sim/keys.txt`. (then: `hbsim.py modules/acid1 modules/acid1/sim/keys.txt`, `hbsim.py … sim/seq_ext.txt` with a `shot`, `check_module.py`)
-3. **`pos` in `seq.c` and `draw_strip` reading it.** Replace `seq_demo` with `seq_factory`. (then: `hbsim.py` with `seq_int.txt` and `seq_steps.txt`, `check_module.py`)
-4. **Song engine and record.**
-   - Add the song fields, `follow()`, the `seq_start`/`do_step` changes, `seq_rec_pack`/`unpack` with ACD3 and ACD2, and `load_record`/`save_record` through them.
-   - Write and run `sim/rec_test.c`.
-   - The SEQ page's SEL/ALGORITHM, so a song can be played.
-
-   (then: `rec_test`, `check_module.py`)
-5. **`PG_SONGW`, the song page and its screen.** Write `song_write.txt` (with `shot`s), `song_int.txt` and `song_ext.txt`. (then: `hbsim.py` with each, `check_module.py`)
-6. **`sim/onsets.py`.** Run it on `seq_steps`, `song_int` and `song_ext`, and keep the outputs under `build/`. (then: the three `onsets.py` runs)
-7. **`key_leds()` and its `HB_SIM` log; `release()` turns them off.** Write `sim/leds.txt`, which plays 2 bars of a pattern, 2 bars of a song, a stop, and pattern write with cursor moves. (then: `hbsim.py … sim/leds.txt`, `check_module.py`)
-8. **Pieces.**
-   - `piece3.txt`: the demo song from a fresh init, a CC 74 sweep from 20 to 110, a stop, and a 5 s tail.
-   - `piece4.txt`: the test song under clock at 100 then 140 BPM, then Stop, Continue and Start.
-   - `piece5.txt`: keys with DECAY swept, then the same keys transposing.
-
-   Run every round 1 and round 2 script too, then the final `check_module.py`. The pull request lists measured, estimated and hardware-unverified claims.
+1. **Baseline.** Do this before any edit.
+   - Run `check_module.py` on round 3 as it is. Note CPU, RAM, `.dock` size, accept[0]/[1] and the LED warnings.
+   - Run every `sim/*.txt` with `hbsim.py`, keeping each output under `build/base/<script>`. `grep 'acid1 step'` each log into `build/base/<script>.steps`.
+   - Run `rec_test`.
+   - Then: `check_module.py`, `hbsim.py` on each script.
+2. **The mode switch and the song-write transport.** Add `EV_MODE` and `mode_want`, and the FA/FB guard in `midi()`.
+   - Then: `hbsim.py` with `song_int.txt` and `song_ext.txt`. Their step logs must be identical to the baseline.
+   - Then `check_module.py`.
+3. **Button LEDs.** Write `btn_leds()` from the table, with its cache. Remove `lights()`. Make `release()` turn the buttons off.
+   - Write the first part of `sim/leds_all.txt`, with a `phase` line per state:
+     - the play page stopped, `bd 12` playing, `bd 0` / `bd 1` OCT;
+     - the SEQ page in PATTERN mode, INT, playing and stopped;
+     - GLO to EXT, with `clk 125`, `rt 250`, `rt 252`, then back to INT with `clk 0`;
+     - SEL to SONG, SEL back to PATTERN, and SEL while playing (point 5).
+   - Then: `hbsim.py modules/acid1 modules/acid1/sim/leds_all.txt --out build/hbsim`. Check `sim-leds.txt` against the table, and that no line says ` audio` or ` bad`.
+4. **Step keys on the lower row.** Write `STEP_KEY`, `keys_want()` for the play page while running and stopped, and `key_led[27]`. Remove the `HB_SIM` LED logs.
+   - Extend `leds_all.txt`: the play page plays pattern 1 for 2 bars, then the demo song (SONG mode, song 1) for 4 bars on the play page.
+   - Then: `hbsim.py … leds_all.txt`. Check one `K<n> 1` per step, no black key lit, and ties at 2. Measure the lateness against the `acid1 step` lines.
+5. **The choice keys.** Write the SEQ-page key handling and LEDs (PATTERN 1-8, SONG 1-4) and song write (patterns 1-8; songs with EDIT held).
+   - Remap `song_write.txt`, `song_int.txt` and `song_ext.txt`. Their step logs and `shot`s must match the baseline.
+   - Extend `leds_all.txt`:
+     - the SEQ page: `enc 1 1`, `kd 4`, the same in SONG mode, both playing and stopped;
+     - song write: `kd` writes, `enc 0` moves, `bd 6` with `kd 2` picks song 2, `bu 6`;
+     - ENV and LFO; `rt 250` and `rt 251` (ignored); `bd 13` out.
+   - Then: `hbsim.py` with each, and `check_module.py`.
+6. **Pattern write in both passes.** Write the pitch keys (glow, plus the step's pitch lit), the upper-row toggles, the time pass's step keys (cursor) and NOTE/TIE/REST, and EDIT held for the choice. Update the help lines and the header comment.
+   - Remap `seq_write.txt`, `seq_steps.txt` and `piece3.txt`. Their step logs must match the baseline.
+   - Extend `leds_all.txt`:
+     - pitch pass: `enc 0 3`; `kd 1`; `kd 20`; `kd 22`; `kd 9`; `bd 0` and `bd 4` (the same toggles from buttons); `bd 6` with `kd 2` picks pattern 2, `bu 6`;
+     - time pass: `bd 11`; `kd 14` (cursor to step 9); `kd 3` (TIE); `kd 5` (REST); `kd 1` (NOTE); a `shot`;
+     - `bd 13` back to play, then `end` (release).
+   - Then: `hbsim.py … leds_all.txt`, `hbsim.py … seq_write.txt`, and `check_module.py`.
+7. **`sim/piece4.txt`.** Write it, then run `hbsim.py`, then `onsets.py build/hbsim/…/sim.wav --bpm 100 --bpm2 140 --at-ms T --tol 256`, keeping its output under `build/`.
+8. **Everything again.**
+   - Every round 1-3 script and piece: diff the step logs against step 1, and compare `sim.json` peaks.
+   - `onsets.py` on `seq_steps`, `song_int` and `song_ext`; `rec_test`; `keys.txt`.
+   - The final `check_module.py`.
+   - The PR includes:
+     - the button table;
+     - the `sim-leds.txt` of `leds_all.txt`, a block per phase, with its command;
+     - the clash choices (the SEQ page shows the choice; EDIT on the write pages);
+     - ties glow like notes;
+     - the toggle meaning ("set for the step" = the toggles waiting for the step at the cursor);
+     - each claim marked as measured, estimated or hardware-unverified.
 
 ## Risks
-- **DECAY and an unaccented note's length.**
-  - In Open303, DECAY sets the filter envelope of plain notes; the amp envelope may not follow it. The "length" may therefore show as brightness decay, not as level decay.
-  - Measure in step 2 for both the key and MIDI velocity 90; the target only asks that they match.
-- **`H->load` with a size different from what was saved.**
-  - The sim refuses. Read fm1-dock's own `load` (in `$FM1_DOCK/firmware/dock/`) to see what the real host does with 184 vs 222.
-  - If it returns the first n bytes of a longer record, try `ACD3` first (as planned). If it refuses a larger n, the ACD2 path still works.
-- **`pos` and `cur` across the pattern wrap.** The LEDs and the strip must use `pos` only, or step 16 of the old pattern would show against the new one for one pass.
-- **Onset detection in `onsets.py`.** A slide or tie gives no attack, so the timing runs use all-NOTE patterns only. With resonance high, the RMS rise may be smeared; use the scripts' panel defaults with cutoff up.
-- **Flash.** Round 2's size has not been read yet. If step 1 shows over 74 KiB, the song page must be lean: digits drawn with `H->text`, no new bitmaps.
-- **`sim/rec_test.c`.** Confirm that `hbmod.py` and `hbsim.py` take only the top-level `*.c` and not `sim/*.c`. If they glob deeper, move the test out of the module's tree under `build/`, or ask.
+- **"At most one block late."** `hb_host_sim.c` calls `draw()` every 4 blocks (about 23 ms), so the harness log can show LEDs up to about 4 blocks after the step. A module cannot do better without setting LEDs from `render()`, which the rules forbid.
+  - Measure the lateness (the `acid1 step` ms against the `K… 1` ms) and report the worst case.
+  - Read how often the real host's main loop calls `draw()` in `$FM1_DOCK/firmware/dock/`, and say so in the PR as estimated.
+  - If the maintainer's tolerance means one 256-frame block in the harness, see *Stop if*.
+- **Remapping the old scripts.** If a script's data entry is remapped wrongly, the step log changes and could be mistaken for an engine change. The step-1 baseline diffs catch it. Fix the script, never `seq.c`.
+- **Song write changes for the player.** The keys move from C4..G4 to the first 8 white keys, the song choice moves to EDIT + key, and the time pass moves to the upper row. Round 3's PR screenshots and help lines go stale; the PR lists the changes.
+- **Help-line width.** The new pitch-pass help may not fit in 232 px at font 1. Measure it with `text_w` under `HB_SIM`. If it is too wide, abbreviate (`DN UP ACC SLD on F#3 G#3 C#5 D#5`).
+- **The cost of LED sends.** A full redraw sends 40 LEDs once, and in steady play about 2 per step. This is main-loop only, so the CPU gate is not touched.
 
 ## Stop if
-- accept[0], accept[1], the CPU (35 %), RAM (20 KiB) or flash (80 KiB) fail and can only be met by changing a budget, a tolerance or `dsp/`.
-- The record cannot be kept within 240 B with every field the spec lists.
-- DECAY does not change a velocity-90 note's length at all in the unchanged voice, so the panel-key target would need an engine change. Report the measurement.
-- Recording the LED calls would need a change to `sdk/` or `tools/`: the `HB_SIM` log must do, or stop and say so.
-- An ACD2 record cannot be read on the real host without a change to fm1-dock.
-- The factory lines turn out to resemble a published pattern: rewrite them, and never transcribe one.
+- The step lateness can only meet the target by setting LEDs from `render()` or a realtime `midi()`, or by changing the harness's draw rate in `sdk/`. Report the measured lateness and stop for the maintainer's decision.
+- accept[0], accept[1], the CPU (35 %), RAM (20 KiB) or flash (80 KiB) fail, or a round 1-3 target figure changes, and the only fix is a budget, a tolerance, or `dsp/` or `seq.c`'s engine.
+- A remapped round 1-3 script cannot give an identical step log. That would mean the behaviour changed; report the diff.
+- Meeting "one meaning per key" needs a choice the spec does not leave to the builder, beyond the two named here (the SEQ page keeps the choice while playing; EDIT held for the choice on the write pages). Ask rather than invent.
+- Recording the LEDs would need anything beyond the harness's own `sim-leds.txt`: no change to `sdk/` or `tools/`.
