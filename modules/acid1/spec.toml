@@ -1,33 +1,35 @@
-# The spec the maintainer approved: joakimeriksson/fm1-dock-mf#8 round 2, comment 7446960265 (edited 2026-12-05T22:39:48Z), agent-ready by joakimeriksson 2026-12-05T22:58:09Z
-# sha256 of the TOML below: f3a394fd06686e52be1d128e866130bc236187d3debccf66d84ea699376a956f
+# The spec the maintainer approved: joakimeriksson/fm1-dock-mf#8 round 3, comment 7447739577 (edited 2026-12-06T08:13:39Z), agent-ready by joakimeriksson 2026-12-06T08:13:43Z
+# sha256 of the TOML below: af210cb65450e2c7b88595ac7cb179ae88ce3c382c5b0a8d87f1caf84c0b7bd0
 [module]
 name = "ACID1"
 dir = "acid1"
 kind = "module"
-base = "modules/acid1"     # this module as round 1 left it; MIDI realtime (HB_F_MIDI_RT) as in $FM1_DOCK/modules/atek303/atek303_module.c
+base = "modules/acid1"     # this module as round 2 left it (PR #11, branch agent/acid1)
 
 [reference]
-what = "Roland TB-303 Bass Line (1981): one VCO (saw, or square shaped from it), a 4-pole diode-ladder low-pass, decay envelope, accent and slide; a 16-step sequencer with per-step pitch, accent, slide, octave up/down and rest/tie, written by step entry, and clocked by its own tempo or DIN sync"
-source = "voice: ATEK303 as carried in fm1-dock modules/atek303 (animatek/FM1-Animatek 564b7a0), which ports Open303 by Robin Schmidt; sequencer: TB-303 Owner's Manual (Roland, 1981), behaviour only, no code"
-licence = "ATEK303 voice: GPL-3.0-or-later; Open303 parts: MIT; fastmath.h: MPL-2.0. All allow a GPL-3.0 module. The sequencer is new code, GPL-3.0-only"
+what = "Roland TB-303 Bass Line (1981): one VCO (saw/square), 4-pole diode-ladder low-pass, decay envelope, accent and slide; 16-step patterns written by step entry, chained into tracks (track mode), clocked by its own tempo or DIN sync"
+source = "voice: ATEK303 as carried in fm1-dock modules/atek303 (animatek/FM1-Animatek 564b7a0), porting Open303 by Robin Schmidt; sequencer and track mode: TB-303 Owner's Manual (Roland, 1981), behaviour only, no code, no patterns"
+licence = "ATEK303 voice: GPL-3.0-or-later; Open303 parts: MIT; fastmath.h: MPL-2.0. The sequencer, the song mode and the factory patterns are new, GPL-3.0-only"
 
 [budgets]                  # enforced: worst block in fm1-emu, RAM and .dock size
-cpu_worst_pct = 35         # unchanged: the sequencer runs once per block, and its cost is negligible next to the voice
-ram_kib = 20               # was 16: 8 patterns x 16 steps (about 0.5 KiB), the edit state and the clock
-flash_kib = 80             # was 64: sequencer, step-entry UI and screen pages (estimated about 8-12 KiB more)
+cpu_worst_pct = 35         # unchanged: measured 32.9 % in fm1-emu, 51 % on the operator's FM-1; song mode is per-pattern-end work only
+ram_kib = 20               # unchanged: songs add under 64 B
+flash_kib = 80             # unchanged: song page, factory patterns and songs about 2-4 KiB
 polyphony = 1
 
 [design]
-engine = "unchanged from round 1: atek303's voice (Open303), algorithmic only"
-extras = "unchanged: on by default, scaled by CC 77, 0 is clean"
-accent = "unchanged for MIDI: velocity >= 100 is accented; a sequencer step's accent flag plays as velocity 127, an unaccented step as 90"
-sequencer = "16 steps per pattern (pattern length 1-16, default 16); each step: note (C-C, 13 keys), octave down/up (-1/0/+1, as the 303's DOWN/UP), accent, slide, and time: note, tie or rest. Slide holds the gate into the next step and glides with the CC 5 time; a tie extends the previous note; a rest has no gate. Gate length about half a step for a plain note, as the 303's"
-transport = "play/stop from the panel and from MIDI Start/Continue/Stop (FA/FB/FC). Clock source: INT (own tempo, 60-200 BPM, default 125, in sixteenths) or EXT (MIDI clock F8, 24 ppqn = 6 clocks a step); falls back to INT tempo display only, and stops when no clock arrives for 1 s in EXT"
-editing = "a pattern-write mode like the 303's: pick the pattern, enter pitch with the keys step by step (with octave and accent/slide toggles), then the time pass (note/tie/rest) on a second pass; the screen shows the step number, its note and its flags. Live play from MIDI and the keys works when the sequencer is stopped. MIDI notes while it plays transpose the pattern (key relative to C2), an extra the operator invited"
-patterns = "8 patterns, saved in the module's own record when silent (magic-versioned, as round 1's settings), and loaded at init; a missing or corrupt record gives 8 empty patterns plus a demo pattern in slot 1"
-startup = "the sequencer is stopped at init: nothing sounds until played (the behaviour checks and the fresh-init [[accept]] rely on it)"
+engine = "unchanged: atek303's voice (Open303), algorithmic only"
+extras = "unchanged"
+accent = "MIDI: velocity >= 100 is accented, as before. Panel keys (no force sensing, arriving as velocity 0) play as velocity 90, unaccented, as an unaccented step; the same holds for keys used to transpose a running pattern. A step's accent flag plays as 127, a plain step as 90"
+sequencer = "unchanged from round 2 (16 steps, note/octave/accent/slide, note/tie/rest, half-step gate)"
+transport = "unchanged; in EXT the header shows EXT only (no BPM figure, or the INT BPM visibly greyed), never 'EXT 125'"
+song = "a song is an ordered list of up to 16 pattern numbers (1-8), like the 303's track mode, e.g. 1-1-2-3-1-1-4-5. 4 songs. A SONG/PATTERN play mode on the sequencer page: in SONG, PLAY (or FA) starts the picked song at its first entry, step 1; each pattern plays its own length and then the next entry follows on the next step boundary, with no gap and no extra step; the song loops to its start at the end. FB continues from the entry and step where it stopped. Follows INT tempo or MIDI clock exactly as a pattern does; transpose works as in pattern play. Edited on the FM-1: a song-write page that picks the song, shows its entries and the cursor, and appends, overwrites, inserts or deletes an entry, and clears the song"
+factory = "on a fresh init (no valid record) slots 1-4 hold original acid lines, each different: (1) a driving 16th line, mostly notes, few rests; (2) slides and ties carrying the line; (3) octave jumps (DOWN/UP) and accents; (4) a sparser line with rests, free to choose. Slots 5-8 are empty. Song 1 is a demo song chaining them (e.g. 1-1-2-2-3-3-4-1); songs 2-4 are empty. Written for this module, not transcribed from a Roland manual, a record or any published pattern"
+patterns = "8 patterns and 4 songs in the module's own record (<= 240 B). New magic (ACD3); songs nibble-packed: 4 x (1 length byte + 8 bytes) = 36 B, about 220 B in all. A valid ACD2 record from round 2 is read for its knobs and patterns, with the demo song added (or, if the maintainer prefers, the songs left empty); a missing or corrupt record gives the factory content. Every field validated on load (entry 1-8, length 0-16)"
+startup = "the sequencer is stopped at init: nothing sounds until played"
+leds = "the note keys' LEDs show the position, as the 303's step LEDs: the 16 steps map to 16 consecutive note keys from F3 (HB_LED_KEY(0) .. HB_LED_KEY(15)). While a pattern or a song plays, the key of the step playing now is lit (1) and moves with each step; the other steps of the pattern glow (2) where they hold a note and are off for rests and steps past the pattern's length. In pattern write, the step under the cursor is lit and the others show as in play. Stopped and not writing: the LEDs the module had before (none, or the panel's own). Set from the main loop only (ui / draw), never from render(), and only when a step or the state changes; all off at release()"
 
-[controls]                 # unchanged; the sequencer's own controls are on the panel only
+[controls]                 # unchanged
 tuning = 3
 slide_time = 5
 waveform = 70
@@ -55,55 +57,77 @@ peak_dbfs = -6.0
 db = 4
 
 [[targets]]
-what = "accented level from a fresh init"
-value = "-6 dBFS peak (measured -14.9 dBFS in round 2's check): set OUT_GAIN once from the default panel the init gives, with no saved settings loaded; the behaviour run must not exceed 4x full scale"
-tolerance = "+-4 dB"
-source = "round 1 spec; the operator's comment"
-
-[[targets]]
-what = "internal-tempo step timing"
-value = "at 125 BPM a step every 120.0 ms; note onsets placed to the sample within a block, not to block boundaries"
-tolerance = "+-1 ms per step, no drift over 64 steps"
-source = "16ths at the tempo; one block is 5.8 ms, so block-quantised steps would wobble audibly"
-
-[[targets]]
-what = "MIDI clock follow"
-value = "6 F8 clocks a step; Start (FA) plays from step 1, Continue (FB) from where it stopped, Stop (FC) stops and drops the gate"
-tolerance = "a step starts within 1 block of its 6th clock"
-source = "MIDI 1.0 realtime messages, 24 ppqn; TB-303 DIN sync (24 ppqn)"
-
-[[targets]]
-what = "slide and tie in the sequencer"
-value = "slide step: no new attack, pitch glides to the next step's note with the CC 5 time; tie: one continuous note; rest: silence for the step"
+what = "panel key velocity"
+value = "a panel key (velocity 0 from the host) plays unaccented: its peak is >= 3 dB under an accented MIDI note of the same pitch, and DECAY (CC 72) changes its length as for a velocity-90 MIDI note"
 tolerance = "-"
-source = "TB-303 Owner's Manual"
+source = "the operator's comment, point 1; the review on #11"
 
 [[targets]]
-what = "stop leaves nothing sounding"
-value = "after Stop (panel or FC) the output is quiet (-60 dBFS) within 4 s, as the behaviour check's stuck-note rule"
+what = "accented level from a fresh init, and OUT_GAIN"
+value = "the pull request states the accent peak report.json's accept[1] measures with OUT_GAIN 31 900, the figure measured with the plan's 22 800, and why the two differ (e.g. the -14.9 dBFS baseline was measured on another patch or with clamping)"
+tolerance = "accept[1]: -6 +-4 dBFS"
+source = "the operator's comment, point 4"
+
+[[targets]]
+what = "internal-tempo step timing, measured by a committed script"
+value = "sim/onsets.py (committed, runs on sim.wav from sim/seq_steps.txt) reports onset spacing and cumulative error in frames at 44 117.6 Hz; at 125 BPM 5294.1 frames a step"
+tolerance = "+-1 ms (44 frames) per step, no drift over 64 steps; the result is quoted in the pull request with the command"
+source = "round 2 target; the operator's comment, point 2"
+
+[[targets]]
+what = "EXT header"
+value = "with the clock source EXT, the screen header reads EXT and shows no active BPM figure (a shot in sim/seq_ext.txt or seq_write.txt shows it)"
 tolerance = "-"
-source = "the factory's behaviour check"
+source = "the operator's comment, point 3"
 
 [[targets]]
-what = "patterns survive a power cycle"
-value = "8 patterns written, release(), init(): the same 8 patterns play"
+what = "key LEDs follow the step"
+value = "playing (pattern or song, INT or EXT): the lit key LED is the step being played, F3 = step 1; it changes once per step, on the step; rests and steps past the length are off, note steps glow; stop leaves no LED lit by the sequencer; a harness script records the LED calls and the pull request quotes them for 2 bars"
+tolerance = "the LED shows the step at most one main-loop pass (a block) late"
+source = "the operator's comment on #8: indicate the position with the key LEDs"
+
+[[targets]]
+what = "song chaining timing"
+value = "in a song, the first step of each next pattern starts exactly one step after the last step of the previous one (pattern lengths 16 and a shorter one, e.g. 12, in the test song); onsets measured by sim/onsets.py"
+tolerance = "+-1 ms, same as within a pattern; no gap, no doubled step"
+source = "TB-303 track mode: patterns follow without a break"
+
+[[targets]]
+what = "song under MIDI clock"
+value = "a song plays under F8 at 100 and 140 BPM; FA restarts the song at entry 1 step 1; FB continues from the entry where FC stopped it"
+tolerance = "a step starts within 1 block of its clock"
+source = "MIDI 1.0 realtime; round 2's clock target"
+
+[[targets]]
+what = "songs and patterns survive a power cycle"
+value = "8 patterns and 4 songs written, release(), init(): the same play, byte-identical pack; a corrupt record gives the factory content; a round 2 ACD2 record keeps its patterns"
 tolerance = "exact"
-source = "the operator's request"
+source = "the operator's comment, point 5"
 
-# round 1's targets still hold: accent threshold, accent >= 3 dB and brighter, decay 200-2000 ms, accent decay 200 ms, slide 60-120 ms tau, resonance at max, tuning +-12 st
+[[targets]]
+what = "factory patterns are distinct and original"
+value = "slots 1-4 differ in feel as described in design.factory (counted: rests, slides+ties, octave changes and accents per pattern are listed in the pull request); none matches a published pattern"
+tolerance = "-"
+source = "the operator's comment, point 6"
 
-[[pieces]]
-what = "the demo pattern played by the sequencer for 8 bars at 125 BPM INT, with CC 74 swept 20 to 110 (a harness script with a play command or the panel key)"
-shows = "an acid line in steady 16ths; the accents punch out; the slides glide without a new attack; the rests are silent; the timing is even with no wobble"
-
-[[pieces]]
-what = "the same pattern under MIDI clock at 100 then 140 BPM, with Stop then Continue, then Start"
-shows = "the sequencer follows the tempo change, Continue resumes mid-pattern, Start restarts at step 1, and Stop leaves no hanging note"
+# round 1's and round 2's other targets still hold: accent threshold for MIDI, accent >= 3 dB and brighter, decay 200-2000 ms, slide, resonance, tuning +-12 st, slide/tie/rest semantics, stop leaves nothing sounding
 
 [[pieces]]
-what = "round 1's two pieces, unchanged"
-shows = "the voice is unchanged by this round apart from the level"
+what = "the demo song (song 1) played from a fresh init at 125 BPM INT through one full pass and back to entry 1, CC 74 swept 20 to 110, then stopped with a 5 s tail"
+shows = "four different acid lines in turn, chained without a gap or extra step; the slide line glides, the octave line jumps and punches on its accents; stop leaves nothing sounding"
+
+[[pieces]]
+what = "a song of patterns of lengths 16 and 12 under MIDI clock at 100 then 140 BPM, with Stop, Continue, then Start"
+shows = "the chain follows the clock, Continue resumes at the right entry and step, Start returns to entry 1"
+
+[[pieces]]
+what = "live panel keys with DECAY swept from minimum to maximum, then the same keys transposing a running pattern"
+shows = "the keys play unaccented and DECAY changes their length; transposing still works"
+
+[[pieces]]
+what = "round 1's and round 2's pieces, unchanged"
+shows = "the voice and pattern play are unchanged by this round"
 
 [budget]
-usd = 55
-builder_run = 30
+usd = 45
+builder_run = 25
