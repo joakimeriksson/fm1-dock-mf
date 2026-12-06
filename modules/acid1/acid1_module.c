@@ -2,15 +2,21 @@
 /* ACID1: a TB-303-style bass line (dsp/acid_voice.c: the ATEK303 voice, Open303 with ATEK's oscillator, diode ladder
  * and analog extras) with a 16-step sequencer of its own (seq.c), as a fm1-dock module. One voice, last-note
  * priority: a note played while another is held slides to it without a new attack; letting go goes back to the newest
- * note still held. Velocity >= 100 is accented.
+ * note still held. MIDI velocity >= 100 is accented; a panel key without force sensing (velocity 0 from the host)
+ * plays as velocity 90, unaccented, as a plain step does.
  *
- * The panel is the module's (HB_F_PANEL). Three pages:
+ * The panel is the module's (HB_F_PANEL). Four pages:
  *   always       KNOB1..4 CUTOFF, RESO, ENV MOD, DECAY; FX SAW / SQUARE; ARP all notes off (and stop);
- *                PLAY play / stop (from step 1); REC pattern write in / out; SEQ the sequencer page in / out
+ *                PLAY play / stop (from step 1; in SONG mode from the song's first entry); REC pattern write in /
+ *                out (on the SEQ page in SONG mode: song write); SEQ the sequencer page in / out
  *   play         keys play (OCT- / OCT+ the octave); while the sequencer plays a key transposes it (C2 = none)
  *                SELECT ACCENT   ALGORITHM TUNING (+-12 st)   PRESETS SLIDE (EDIT held: EXTRAS)
- *   SEQ page     SELECT TEMPO (60-200 BPM)   ALGORITHM PATTERN (1-8, changes at the pattern's end)
- *                PRESETS LENGTH (1-16)       GLO the clock: INT / EXT (MIDI clock)
+ *   SEQ page     SELECT TEMPO (60-200 BPM)   ALGORITHM PATTERN (1-8, changes at the pattern's end), in SONG mode
+ *                the SONG (1-4, from the next start)   PRESETS LENGTH (1-16; PATTERN mode)
+ *                GLO the clock: INT / EXT (MIDI clock)   SEL the play mode: PATTERN / SONG (it stops first)
+ *   song write   SELECT the entry (the last place, +, appends)   ALGORITHM the song   keys C4..G4 write pattern 1..8
+ *                at the entry (overwrite, or append at +) and go on   ENV insert a copy of the entry (pattern 1 at +)
+ *                LFO delete the entry   EDIT held + LFO clear the song   REC or SEQ back to the SEQ page
  *   REC (write)  SELECT the step   ALGORITHM the pattern   PRESETS the length   SEQ the pass: pitch / time
  *                pitch pass: keys C4..C5 write the step's key (heard) and go on; OCT- DOWN, OCT+ UP, ENV ACCENT,
  *                  LFO SLIDE are toggled first and written with the key
@@ -18,8 +24,13 @@
  *   MIDI         CC 3 tuning, 5 slide time, 70 wave, 71 resonance, 72 decay, 74 cutoff, 75 env mod, 76 accent,
  *                77 extras (drift, DAC error, OTA and output saturation; 0 off), 64 sustain, 120 / 123 all off;
  *                FA start, FB continue, FC stop, F8 the clock in EXT (6 a step); a note while the sequencer plays
- *                transposes it
- * The patterns, the tempo and the knobs are kept in the module's record (saved when nothing sounds).
+ *                transposes it; in SONG mode FA starts the picked song at entry 1, step 1, FB continues from the entry
+ *                and the step where it stopped
+ *   key LEDs     F3..A#4 (the first 16 keys) are the steps, as the 303's step LEDs: while a pattern or a song plays,
+ *                the step playing is lit, the pattern's other note (and tie) steps glow, rests and steps past its
+ *                length are off; in pattern write the same with the cursor lit; otherwise off
+ * The patterns, the songs, the tempo and the knobs are kept in the module's record ("ACD3", 222 bytes; round 2's
+ * "ACD2" is read for its knobs and patterns, with the demo song added), saved when nothing sounds.
  * Threads: the main loop (note, cc, ui, draw) queues events and writes the patterns; render() takes the events, runs
  * the sequencer and the voice; realtime MIDI (HB_F_MIDI_RT) comes in the audio interrupt, just before render(). */
 #include "hb_module.h"
@@ -28,9 +39,8 @@
 
 #define SR 44117.647f                           /* 24 MHz / 544 */
 #define BLOCK 256u
-#define OUT_GAIN 31900.0f                       /* the voice's about -1..1 to Q15: an accent at -6 dBFS (default panel) */
-#define REC_MAGIC 0x32444341u                   /* "ACD2" */
-#define REC_SIZE (4u + 9u + SEQ_REC_SIZE)       /* 184 bytes of the record's 240 */
+#define OUT_GAIN 31900.0f                   /* the voice's about -1..1 to Q15: an accent at -6 dBFS (default panel) */
+#define REC_SIZE SEQ_REC3_SIZE                  /* 222 bytes of the record's 240 */
 #define OLD_MAGIC 0x31444341u                   /* round 1's "ACD1": 16 bytes, the knobs */
 #define C_ACC HB_RGB(255, 200, 40)
 #define C_WHITE 0xFFFFu
@@ -44,6 +54,7 @@ enum { CTL_CUTOFF, CTL_RESO, CTL_ENVMOD, CTL_DECAY, CTL_ACCENT, CTL_TUNING, CTL_
 static const uint8_t CTL_CC[N_CTL] = {74, 71, 75, 72, 76, 3, 5, 77, 70};
 static const uint8_t CTL_PARAM[N_CTL] = {AC_CUTOFF, AC_RESONANCE, AC_ENVMOD, AC_DECAY, AC_ACCENT, AC_TUNING, AC_SLIDE,
                                          AC_EXTRAS, AC_WAVE};
+_Static_assert(N_CTL == SEQ_KNOBS, "the record keeps N_CTL knobs");
 static const uint8_t CTL_DEF[N_CTL] = {44, 64, 64, 51, 64, 64, 64, 64, 0};
 static const char *const CTL_NAME[N_CTL] = {"CUTOFF", "RESO", "ENV MOD", "DECAY", "ACCENT", "TUNE", "SLIDE", "EXTRAS",
                                             "WAVE"};
@@ -187,6 +198,37 @@ static void voice_out(int32_t *out, uint32_t m)  /* m (<= BLOCK) frames of the v
         out += 2;
     }
 }
+#ifdef HB_SIM
+/* the harness only: each sequencer note's frame (since init), its distance from the last, the pattern.step sounding,
+ * and the note, in the log: what sim/onsets.py measures in the WAV, from the sequencer's side */
+static uint32_t sim_frames, sim_last;
+static char *sim_u(char *q, uint32_t x)
+{
+    char b[10];
+    int k = 0;
+    do b[k++] = (char)('0' + x % 10u); while ((x /= 10u) && k < 10);
+    while (k) *q++ = b[--k];
+    *q = 0;
+    return q;
+}
+static void sim_step(uint32_t f, uint32_t note)
+{
+    char t[80], *q = t;
+    const char *s = "acid1 step f=";
+    while (*s) *q++ = *s++;
+    q = sim_u(q, f);
+    *q++ = ' '; *q++ = 'd'; *q++ = '=';
+    q = sim_u(q, f - sim_last);
+    *q++ = ' '; *q++ = 'p'; *q++ = '=';
+    q = sim_u(q, (seq.pos >> 8) + 1u);
+    *q++ = '.';
+    q = sim_u(q, (seq.pos & 255u) + 1u);
+    *q++ = ' '; *q++ = 'n'; *q++ = '=';
+    sim_u(q, note);
+    sim_last = f;
+    H->log(t);
+}
+#endif
 static void render(int32_t *out, uint32_t n)
 {
     uint32_t t = r_tail;
@@ -214,8 +256,15 @@ static void render(int32_t *out, uint32_t n)
             }
             ac_gate(&voice, ev[k].on, ev[k].note, ev[k].acc, 0);
             playing = ev[k].on ? ev[k].note + 1u : 0u;
+#ifdef HB_SIM
+            if (ev[k].on)
+                sim_step(sim_frames + off, ev[k].note);
+#endif
         }
         voice_out(out + 2u * pos, m - pos);
+#ifdef HB_SIM
+        sim_frames += m;
+#endif
         if (!seq.running && !seq.gate)
             seq_owns = 0;
         out += 2u * m;
@@ -226,6 +275,9 @@ static void render(int32_t *out, uint32_t n)
 /* realtime MIDI, in the audio interrupt (HB_F_MIDI_RT); the rest in the main loop */
 static void note(uint32_t ch, uint32_t key, uint32_t vel);
 static void cc(uint32_t ch, uint32_t num, uint32_t val);
+#ifdef HB_SIM
+static void sim_cc(uint32_t num);
+#endif
 static void midi(uint32_t st, uint32_t d1, uint32_t d2)
 {
     switch (st) {
@@ -244,8 +296,8 @@ static void midi(uint32_t st, uint32_t d1, uint32_t d2)
 }
 
 /* ---------------------------------------------------------------- the main loop's side --- */
-enum { PG_PLAY, PG_SEQ, PG_WRITE };
-static uint32_t page, wpass, wcur, woct = 1, wacc, wsld;
+enum { PG_PLAY, PG_SEQ, PG_WRITE, PG_SONGW };
+static uint32_t page, wpass, wcur, woct = 1, wacc, wsld, scur;
 static int32_t oct;
 static uint8_t key_held[27];                    /* the note each panel key plays + 1 */
 
@@ -282,6 +334,9 @@ static void cc(uint32_t ch, uint32_t num, uint32_t val)
 #ifdef AC_PROBE
     if (num == 119u) { post(EV_CTL, 0xFFu, val); return; }   /* measurement builds only: the voice's probe */
 #endif
+#ifdef HB_SIM
+    if (num >= 115u && num <= 117u) { sim_cc(num); return; }  /* the harness only: power cycles (sim_cc) */
+#endif
     for (k = 0; k < N_CTL; k++)
         if (CTL_CC[k] == num) {
             set_ctl(k, (int32_t)val);
@@ -295,9 +350,51 @@ static void w_next(void)                        /* the write cursor on, within t
 {
     wcur = wcur + 1u >= wpat()->len ? 0 : wcur + 1u;
 }
+/* song write: the song picked and its entries (the sequencer is stopped on this page) */
+static uint8_t *sw_song(void) { return seq.song[seq.song_pick & 3u]; }
+static uint8_t *sw_len(void) { return &seq.song_len[seq.song_pick & 3u]; }
+static void sw_insert(uint32_t at, uint32_t pat)   /* pat at `at` (0..len), the rest moved on; full: nothing */
+{
+    uint8_t *e = sw_song(), *n = sw_len();
+    uint32_t i;
+    if (*n >= SEQ_SONG_MAX || at > *n)
+        return;
+    for (i = *n; i > at; i--)
+        e[i] = e[i - 1u];
+    e[at] = (uint8_t)(pat & 7u);
+    (*n)++;
+}
+static void sw_delete(uint32_t at)
+{
+    uint8_t *e = sw_song(), *n = sw_len();
+    uint32_t i;
+    if (at >= *n)
+        return;
+    for (i = at; i + 1u < *n; i++)
+        e[i] = e[i + 1u];
+    e[--(*n)] = 0;
+    if (scur > *n)
+        scur = *n;
+}
 static void key_down(uint32_t k, int32_t arg)
 {
     uint32_t n;
+    if (page == PG_SONGW) {                     /* C4..G4: pattern 1..8 at the entry */
+        uint8_t *len = sw_len();
+        if (k < 7u || k > 14u)
+            return;
+        if (scur < *len)
+            sw_song()[scur] = (uint8_t)(k - 7u);
+        else if (*len < SEQ_SONG_MAX)
+            sw_insert(*len, k - 7u);
+        else
+            return;
+        scur = scur + 1u > *len ? *len : scur + 1u;     /* on: the next entry, or + */
+        if (scur >= SEQ_SONG_MAX)
+            scur = SEQ_SONG_MAX - 1u;                   /* full: no + */
+        touch();
+        return;
+    }
     if (page == PG_WRITE) {
         seq_pat_t *p = wpat();
         if (wcur >= p->len)
@@ -325,7 +422,7 @@ static void key_down(uint32_t k, int32_t arg)
     }
     n = (uint32_t)clampi(53 + 12 * oct + (int32_t)k, 0, 127);
     key_held[k] = (uint8_t)(n + 1u);
-    post(EV_ON, n, arg > 0 ? (uint32_t)arg : 100u);
+    post(EV_ON, n, arg > 0 ? (uint32_t)arg : 90u);   /* no force sensed: unaccented, as a plain step */
 }
 static void key_up(uint32_t k)
 {
@@ -353,16 +450,32 @@ static void enc(uint32_t id, int32_t arg)
         }
         return;
     }
+    if (page == PG_SONGW) {
+        if (id == HB_ENC_SELECT) {
+            uint32_t n = *sw_len();
+            scur = (uint32_t)clampi((int32_t)scur + arg, 0, (int32_t)(n < SEQ_SONG_MAX ? n : SEQ_SONG_MAX - 1u));
+        } else if (id == HB_ENC_ALGORITHM) {
+            seq.song_pick = (uint8_t)clampi(seq.song_pick + arg, 0, SEQ_SONGS - 1);
+            scur = 0;
+            touch();
+        }
+        return;
+    }
     if (id == HB_ENC_SELECT) {
         if (page == PG_SEQ)
             seq_set_bpm(&seq, (uint32_t)clampi(seq.bpm + arg, SEQ_BPM_MIN, SEQ_BPM_MAX));
         else
             wcur = (uint32_t)clampi((int32_t)wcur + arg, 0, p->len - 1);
     } else if (id == HB_ENC_ALGORITHM) {
-        seq.next = (uint8_t)clampi(seq.next + arg, 0, SEQ_PATS - 1);
+        if (page == PG_SEQ && seq.mode == SEQ_MSONG)    /* the song: from the next start */
+            seq.song_pick = (uint8_t)clampi(seq.song_pick + arg, 0, SEQ_SONGS - 1);
+        else
+            seq.next = (uint8_t)clampi(seq.next + arg, 0, SEQ_PATS - 1);
         if (wcur >= wpat()->len)
             wcur = 0;
     } else if (id == HB_ENC_PRESETS) {
+        if (page == PG_SEQ && seq.mode == SEQ_MSONG)
+            return;
         p->len = (uint8_t)clampi(p->len + arg, 1, SEQ_STEPS);
         if (wcur >= p->len)
             wcur = p->len - 1u;
@@ -393,6 +506,8 @@ static void ui(uint32_t ev, int32_t arg)
         case HB_BTN_PLAY:
             if (page == PG_WRITE)
                 page = PG_PLAY;
+            else if (page == PG_SONGW)
+                page = PG_SEQ;
             if (VR(seq.running))
                 post(EV_STOP, 0, 0);
             else
@@ -401,7 +516,13 @@ static void ui(uint32_t ev, int32_t arg)
         case HB_BTN_REC:
             if (page == PG_WRITE)
                 page = PG_PLAY;
-            else {
+            else if (page == PG_SONGW)
+                page = PG_SEQ;
+            else if (page == PG_SEQ && seq.mode == SEQ_MSONG) {   /* song write */
+                post(EV_STOP, 0, 0);
+                page = PG_SONGW;
+                scur = 0;
+            } else {
                 post(EV_STOP, 0, 0);
                 page = PG_WRITE;
                 wpass = 0;
@@ -415,12 +536,19 @@ static void ui(uint32_t ev, int32_t arg)
                 wpass ^= 1u;
                 wcur = 0;
             } else
-                page = page == PG_SEQ ? PG_PLAY : PG_SEQ;
+                page = page == PG_SEQ ? PG_PLAY : PG_SEQ;   /* (from song write: back to the SEQ page) */
             break;
         case HB_BTN_GLO:
             if (page == PG_SEQ) {
                 post(EV_STOP, 0, 0);
                 seq.src = seq.src == SEQ_INT ? SEQ_EXT : SEQ_INT;
+                touch();
+            }
+            break;
+        case HB_BTN_SEL:
+            if (page == PG_SEQ) {               /* PATTERN / SONG: stopped first */
+                post(EV_STOP, 0, 0);
+                seq.mode = seq.mode == SEQ_MSONG ? SEQ_MPAT : SEQ_MSONG;
                 touch();
             }
             break;
@@ -432,8 +560,27 @@ static void ui(uint32_t ev, int32_t arg)
             if (page == PG_WRITE) woct = woct == 2 ? 1 : 2;
             else if (oct < 2) oct++;
             break;
-        case HB_BTN_ENV: if (page == PG_WRITE) wacc ^= 1u; break;
-        case HB_BTN_LFO: if (page == PG_WRITE) wsld ^= 1u; break;
+        case HB_BTN_ENV:
+            if (page == PG_WRITE)
+                wacc ^= 1u;
+            else if (page == PG_SONGW) {        /* insert: a copy of the entry, pattern 1 at + */
+                sw_insert(scur, scur < *sw_len() ? sw_song()[scur] : 0u);
+                touch();
+            }
+            break;
+        case HB_BTN_LFO:
+            if (page == PG_WRITE)
+                wsld ^= 1u;
+            else if (page == PG_SONGW) {
+                if (edit_held) {                /* EDIT + LFO: the song cleared */
+                    while (*sw_len())
+                        sw_delete(0);
+                    scur = 0;
+                } else
+                    sw_delete(scur);
+                touch();
+            }
+            break;
         default: break;
         }
         return;
@@ -506,21 +653,39 @@ static void draw_boxes(void)
                 put_i(t, (int32_t)val);
             bar = (int32_t)val;
             sig = 0;
+        } else if (page == PG_SONGW) {
+            static const char *const GN[4] = {"ENTRY", "SONG", "ENTRIES", "PATTERN"};
+            uint32_t n = *sw_len();
+            name = GN[k - 4u];
+            switch (k) {
+            case 4: val = scur + 1u; break;
+            case 5: val = seq.song_pick + 1u; break;
+            case 6: val = n; break;
+            default: val = scur < n ? sw_song()[scur] + 1u : 0u; break;
+            }
+            if ((k == 4u && scur >= n) || (k == 7u && !val))
+                put_s(t, k == 4u ? "+" : "-");
+            else
+                put_i(t, (int32_t)val);
+            sig = page | (k == 4u && scur >= n) << 4;
         } else {
             static const char *const SN[4] = {"TEMPO", "PATTERN", "LENGTH", "CLOCK"};
             static const char *const WN[4] = {"STEP", "PATTERN", "LENGTH", "PASS"};
+            uint32_t song = page == PG_SEQ && seq.mode == SEQ_MSONG;
             name = page == PG_SEQ ? SN[k - 4u] : WN[k - 4u];
+            if (song && k == 5u) name = "SONG";
+            if (song && k == 6u) name = "ENTRIES";
             switch (k) {
             case 4: val = page == PG_SEQ ? seq.bpm : wcur + 1u; break;
-            case 5: val = seq.next + 1u; break;
-            case 6: val = wpat()->len; break;
+            case 5: val = song ? seq.song_pick + 1u : seq.next + 1u; break;
+            case 6: val = song ? seq.song_len[seq.song_pick & 3u] : wpat()->len; break;
             default: val = page == PG_SEQ ? seq.src : wpass; break;
             }
             if (k == 7u)
                 put_s(t, page == PG_SEQ ? (val ? "EXT" : "INT") : (val ? "TIME" : "PITCH"));
             else
                 put_i(t, (int32_t)val);
-            sig = page;
+            sig = page | song << 4;
         }
         sig = 0x80000000u | sig << 12 | val;
         if (drawn_box[k] != sig) {
@@ -529,10 +694,42 @@ static void draw_boxes(void)
         }
     }
 }
-static void draw_strip(uint32_t running, uint32_t shown)
+static void draw_song_strip(void)              /* song write: the entries as digits, the cursor red, + to append */
 {
-    const seq_pat_t *p = &seq.pat[running ? seq.cur : seq.next];
-    uint32_t i, sig = 2166136261u, mark = page == PG_WRITE ? wcur : running ? shown : 99u;
+    const uint8_t *e = sw_song();
+    uint32_t i, n = *sw_len(), sig = 2166136261u;
+    for (i = 0; i < SEQ_SONG_MAX; i++)
+        sig = (sig ^ (i < n ? e[i] + 1u : 0u)) * 16777619u;
+    sig = (sig ^ n << 8 ^ scur << 16 ^ 0x5000000u) * 16777619u;
+    if (sig == drawn_strip)
+        return;
+    drawn_strip = sig;
+    H->fill(0, 24, 240, 22, C_BLACK);
+    for (i = 0; i < SEQ_SONG_MAX; i++) {
+        int32_t x = 1 + 15 * (int32_t)i;
+        char d[2] = {i < n ? (char)('1' + e[i]) : '+', 0};
+        if (i > n)
+            break;
+        if (i == scur)
+            H->fill(x, 25, 13, 20, C_RED);
+        H->text(x, 26, 13, 0, d, i == scur ? C_WHITE : i < n ? C_ACC : C_GREY, 1);
+    }
+}
+static void draw_strip(uint32_t running, uint32_t pos)
+{
+    const seq_pat_t *p = &seq.pat[running ? (pos >> 8) & 7u : seq.next];
+    uint32_t i, sig = 2166136261u, mark = page == PG_WRITE ? wcur : running ? (pos & 15u) : 99u;
+    static uint32_t was_song;
+    if (page == PG_SONGW) {
+        draw_song_strip();
+        was_song = 1;
+        return;
+    }
+    if (was_song) {                             /* the song strip's digits away */
+        H->fill(0, 24, 240, 22, C_BLACK);
+        was_song = 0;
+        drawn_strip = 0;
+    }
     for (i = 0; i < SEQ_STEPS; i++)
         sig = (sig ^ p->pitch[i] ^ (uint32_t)p->time[i] << 8) * 16777619u;
     sig = (sig ^ p->len ^ mark << 8 ^ (uint32_t)(p - seq.pat) << 16) * 16777619u;
@@ -553,14 +750,16 @@ static void draw_strip(uint32_t running, uint32_t shown)
 }
 static void lights(uint32_t running)
 {
-    uint32_t w = page == PG_WRITE, sig;
+    uint32_t w = page == PG_WRITE, sw = page == PG_SONGW, sig;
     uint32_t dn = w ? woct == 0 : oct < 0, up = w ? woct == 2 : oct > 0;
-    sig = 0x80000000u | (v[CTL_WAVE] >= 64u) | running << 1 | w << 2 | (page == PG_SEQ || (w && wpass)) << 3 |
-          (seq.src == SEQ_EXT) << 4 | dn << 5 | up << 6 | (w && wacc) << 7 | (w && wsld) << 8;
+    sig = 0x80000000u | (v[CTL_WAVE] >= 64u) | running << 1 | (w || sw) << 2 |
+          (page == PG_SEQ || sw || (w && wpass)) << 3 | (seq.src == SEQ_EXT) << 4 | dn << 5 | up << 6 |
+          (w && wacc) << 7 | (w && wsld) << 8 | (seq.mode == SEQ_MSONG) << 9;
     if (sig == drawn_led)
         return;
     drawn_led = sig;
     H->led(HB_BTN_FX, sig & 1u);
+    H->led(HB_BTN_SEL, sig >> 9 & 1u);
     H->led(HB_BTN_PLAY, sig >> 1 & 1u);
     H->led(HB_BTN_REC, sig >> 2 & 1u);
     H->led(HB_BTN_SEQ, sig >> 3 & 1u);
@@ -570,22 +769,70 @@ static void lights(uint32_t running)
     H->led(HB_BTN_ENV, sig >> 7 & 1u);
     H->led(HB_BTN_LFO, sig >> 8 & 1u);
 }
+/* the note keys' LEDs as the 303's step LEDs: key i (F3 + i) is step i; 1 the step playing (or the write cursor),
+ * 2 a note or tie step of the pattern, 0 a rest, a step past its length, or nothing playing. Only changes are sent. */
+static uint8_t key_led[SEQ_STEPS];
+static void key_leds(uint32_t running, uint32_t pos)
+{
+    const seq_pat_t *p = 0;
+    uint32_t i, mark = 99u, chg = 0;
+    if (running) {
+        p = &seq.pat[(pos >> 8) & 7u];
+        mark = pos & 15u;
+    } else if (page == PG_WRITE) {
+        p = wpat();
+        mark = wcur;
+    }
+    for (i = 0; i < SEQ_STEPS; i++) {
+        uint32_t st = !p ? 0u : i == mark ? 1u : i < p->len && p->time[i] != SEQ_REST ? 2u : 0u;
+        if (st != key_led[i]) {
+            H->led(HB_LED_KEY(i), st);
+            key_led[i] = (uint8_t)st;
+            chg = 1;
+        }
+    }
+#ifdef HB_SIM
+    if (chg) {                                  /* the harness's record of the LEDs: the time, the lit key, the map */
+        char t[64], *q = put_s(t, "acid1 leds ms=");
+        uint32_t ms = H->ms(), d = 100000u, lit = 0;
+        for (; d; d /= 10u)
+            *q++ = (char)('0' + ms / d % 10u);
+        for (i = 0; i < SEQ_STEPS; i++)
+            if (key_led[i] == 1u)
+                lit = i + 1u;
+        q = put_s(q, " lit=");
+        q = put_i(q, (int32_t)lit);
+        q = put_s(q, " map=");
+        for (i = 0; i < SEQ_STEPS; i++)
+            *q++ = (char)('0' + key_led[i]);
+        *q = 0;
+        H->log(t);
+    }
+#else
+    (void)chg;
+#endif
+}
+static void key_leds_off(void)
+{
+    uint32_t i;
+    for (i = 0; i < SEQ_STEPS; i++) {
+        H->led(HB_LED_KEY(i), 0);
+        key_led[i] = 0;
+    }
+#ifdef HB_SIM
+    H->log("acid1 leds release: all off");
+#endif
+}
 static void save_record(void)
 {
-    uint32_t k;
-    rec[0] = (uint8_t)REC_MAGIC;
-    rec[1] = (uint8_t)(REC_MAGIC >> 8);
-    rec[2] = (uint8_t)(REC_MAGIC >> 16);
-    rec[3] = (uint8_t)(REC_MAGIC >> 24);
-    for (k = 0; k < N_CTL; k++)
-        rec[4u + k] = v[k];
-    seq_pack(&seq, rec + 4u + N_CTL);
+    seq_rec_pack(&seq, v, rec);
     H->save(rec, REC_SIZE);
     dirty = 0;
 }
 static void draw(uint32_t full)
 {
-    uint32_t pl = playing, running = VR(seq.running), shown = VR(seq.shown), sig, k;
+    uint32_t pl = playing, running = VR(seq.running), pos = seq.pos, sig, k;
+    uint32_t wr = page == PG_WRITE || page == PG_SONGW, song = seq.mode == SEQ_MSONG;
     char t[32], *q;
     if (full || !drawn_ok) {
         H->fill(0, 0, 240, 240, C_BLACK);
@@ -593,25 +840,57 @@ static void draw(uint32_t full)
         H->fill(0, 48, 240, 2, C_ACC);
         for (k = 0; k < 8u; k++)
             drawn_box[k] = 0;
+        for (k = 0; k < SEQ_STEPS; k++)
+            key_led[k] = 0xFFu;                 /* the key LEDs sent again */
         drawn_head = drawn_strip = drawn_info = drawn_help = drawn_led = 0;
         drawn_ok = 1;
     }
-    /* the header: the wave, the clock, the transport */
-    sig = 0x80000000u | (v[CTL_WAVE] >= 64u) | seq.src << 1 | running << 2 | (page == PG_WRITE) << 3 |
-          (uint32_t)seq.bpm << 8;
+    /* the header: the wave, the clock (INT and its tempo; EXT alone: the clock is MIDI's), the song, the transport */
+    sig = 0x80000000u | (v[CTL_WAVE] >= 64u) | seq.src << 1 | running << 2 | wr << 3 | song << 4 |
+          (uint32_t)seq.song_pick << 5 | (seq.src == SEQ_INT ? (uint32_t)seq.bpm << 8 : 0u);
     if (sig != drawn_head) {
         H->fill(66, 4, 174, 18, C_BLACK);
         H->text(66, 4, 60, 0, v[CTL_WAVE] >= 64u ? "SQUARE" : "SAW", C_WHITE, 0);
-        q = put_s(t, seq.src == SEQ_EXT ? "EXT " : "INT ");
-        q = put_i(q, seq.bpm);
-        put_s(q, page == PG_WRITE ? " WRITE" : running ? " PLAY" : " STOP");
-        H->text(126, 4, 114, 0, t, running ? C_ACC : page == PG_WRITE ? C_RED : C_GREY, 0);
+        q = t;
+        if (seq.src == SEQ_EXT)
+            q = put_s(q, "EXT");
+        else {
+            q = put_s(q, "INT ");
+            q = put_i(q, seq.bpm);
+        }
+        if (song) {
+            q = put_s(q, " S");
+            q = put_i(q, seq.song_pick + 1);
+        }
+        put_s(q, wr ? " REC" : running ? " PLAY" : " STOP");   /* "INT 200 S4 REC": 112 px of 114 */
+        H->text(126, 4, 114, 0, t, running ? C_ACC : wr ? C_RED : C_GREY, 0);
         drawn_head = sig;
+#ifdef HB_SIM
+        H->log(t);                              /* the harness's record of the header */
+#endif
     }
-    draw_strip(running, shown);
+    draw_strip(running, pos);
+    key_leds(running, pos);
     draw_boxes();
-    /* the info line: the note sounding, or the step at the write cursor */
-    if (page == PG_WRITE) {
+    /* the info line: the note sounding, or the step at the write cursor, or the song's entry */
+    if (page == PG_SONGW) {
+        uint32_t n = *sw_len();
+        sig = 0x20000000u | scur << 16 | n << 8 | seq.song_pick << 4 | (scur < n ? sw_song()[scur] + 1u : 0u);
+        q = put_s(t, "SONG ");
+        q = put_i(q, seq.song_pick + 1);
+        q = put_s(q, "  E");
+        if (scur < n)
+            q = put_i(q, (int32_t)scur + 1);
+        else
+            q = put_s(q, "+");
+        q = put_s(q, "/");
+        q = put_i(q, (int32_t)n);
+        q = put_s(q, "  PAT ");
+        if (scur < n)
+            put_i(q, sw_song()[scur] + 1);
+        else
+            put_s(q, "-");
+    } else if (page == PG_WRITE) {
         const seq_pat_t *p = wpat();
         uint32_t pb = p->pitch[wcur < p->len ? wcur : 0], tm = p->time[wcur < p->len ? wcur : 0];
         sig = 0x40000000u | wcur << 16 | pb << 8 | tm;
@@ -638,11 +917,11 @@ static void draw(uint32_t full)
     }
     if (sig != drawn_info) {
         H->fill(0, 196, 240, 18, C_BLACK);
-        H->text(4, 196, 232, 0, t, page == PG_WRITE ? C_WHITE : C_ACC, 0);
+        H->text(4, 196, 232, 0, t, wr ? C_WHITE : C_ACC, 0);
         drawn_info = sig;
     }
     /* the help line */
-    sig = page | wpass << 4 | (page == PG_WRITE ? woct << 8 | wacc << 12 | wsld << 13 : 0) | 0x80000000u;
+    sig = page | wpass << 4 | song << 5 | (page == PG_WRITE ? woct << 8 | wacc << 12 | wsld << 13 : 0) | 0x80000000u;
     if (sig != drawn_help) {
         if (page == PG_WRITE && !wpass) {
             q = put_s(t, "PITCH C4-C5:");
@@ -650,7 +929,9 @@ static void draw(uint32_t full)
             q = put_s(q, wacc ? " ACC" : "");
             put_s(q, wsld ? " SLD" : "");
         } else
-            put_s(t, page == PG_WRITE ? "TIME C4 NOTE D4 TIE E4 REST" : page == PG_SEQ ? "GLO CLOCK  SEQ BACK"
+            put_s(t, page == PG_WRITE ? "TIME C4 NOTE D4 TIE E4 REST"
+                     : page == PG_SONGW ? "C4-G4 PAT  ENV INS  LFO DEL"
+                     : page == PG_SEQ ? (song ? "SEL PATTERN  REC SONG" : "SEL SONG  GLO CLOCK")
                      : "SEQ PAGE  REC WRITE");
         H->fill(0, 216, 240, 22, C_BLACK);
         H->text(4, 216, 232, 0, t, C_DIM, 1);
@@ -659,24 +940,78 @@ static void draw(uint32_t full)
     lights(running);
     hb_key0(H, 53 + 12 * oct);
     /* the record, when nothing sounds */
-    if (dirty && !running && !pl && page != PG_WRITE && H->ms() - t_save > 2000u)
+    if (dirty && !running && !pl && !wr && H->ms() - t_save > 2000u)
         save_record();
 }
 
-static int load_record(void)                    /* 0: the knobs and the patterns from the record */
+/* the knobs, the patterns and the songs from the record: 3 "ACD3", 2 round 2's "ACD2" (the host gives a record back
+ * only at the length it was saved with, so each is asked for at its own), 0 none good */
+static int load_record(void)
 {
-    uint32_t k;
-    if (H->load(rec, REC_SIZE) || (rec[0] | rec[1] << 8 | rec[2] << 16 | (uint32_t)rec[3] << 24) != REC_MAGIC)
-        return 1;
-    for (k = 0; k < N_CTL; k++)
-        if (rec[4u + k] > 127u)
-            return 1;
-    if (seq_unpack(&seq, rec + 4u + N_CTL))
-        return 1;
-    for (k = 0; k < N_CTL; k++)
-        v[k] = rec[4u + k];
+    if (!H->load(rec, SEQ_REC3_SIZE) && !seq_rec_unpack(&seq, v, rec, SEQ_REC3_SIZE))
+        return 3;
+    if (!H->load(rec, SEQ_REC2_SIZE) && !seq_rec_unpack(&seq, v, rec, SEQ_REC2_SIZE))
+        return 2;
     return 0;
 }
+static uint32_t rec_from;                       /* what init() loaded: 3 ACD3, 2 ACD2, 1 ACD1's knobs, 0 none */
+
+#ifdef HB_SIM
+/* the harness only (hbsim.py defines HB_SIM; never in a .dock): what a power cycle keeps, in the log.
+ *   CC 117: release() and init(), as a power cycle (release saves what is not saved yet)
+ *   CC 116: a record with one entry nibble of 9 saved, then the same: init() must refuse it (the factory content)
+ *   CC 115: the state saved as a round 2 "ACD2" record (184 bytes), then the same: its knobs and patterns kept */
+static int init(const hb_host_t *h);
+static void release(void);
+static uint32_t fnv(const uint8_t *p, uint32_t n)
+{
+    uint32_t x = 2166136261u;
+    while (n--)
+        x = (x ^ *p++) * 16777619u;
+    return x;
+}
+static void sim_report(void)
+{
+    uint8_t r[SEQ_REC3_SIZE];
+    uint32_t p, i;
+    seq_rec_pack(&seq, v, r);
+    H->log_u32("acid1 rec: the whole pack's hash ", fnv(r, SEQ_REC3_SIZE));
+    H->log_u32("acid1 rec: knobs + patterns hash ", fnv(r + 4, SEQ_REC2_SIZE - 4u));
+    H->log_u32("acid1 rec: songs + mode hash ", fnv(r + SEQ_REC2_SIZE, SEQ_REC3_SIZE - SEQ_REC2_SIZE));
+    H->log_u32("acid1 rec: song 1 length ", seq.song_len[0]);
+    for (p = 0; p < 4u; p++) {                  /* rests, slides + ties, DOWN/UP notes, accents */
+        const seq_pat_t *q = &seq.pat[p];
+        uint32_t re = 0, st = 0, oc = 0, ac = 0;
+        for (i = 0; i < q->len; i++) {
+            re += q->time[i] == SEQ_REST;
+            st += q->time[i] == SEQ_TIE || (q->time[i] == SEQ_NOTE && (q->pitch[i] & SEQ_SLIDE));
+            oc += q->time[i] == SEQ_NOTE && SEQ_OCT(q->pitch[i]) != 1u;
+            ac += q->time[i] == SEQ_NOTE && (q->pitch[i] & SEQ_ACC);
+        }
+        H->log_u32("acid1 pattern 1-4 (n, rests, slides+ties, DN/UP, accents) ",
+                   (p + 1u) << 28 | re << 24 | st << 16 | oc << 8 | ac);
+    }
+}
+static void sim_cc(uint32_t num)
+{
+    const hb_host_t *h = H;
+    H->log_u32("acid1 power cycle, CC ", num);
+    sim_report();
+    if (num != 117u) {
+        seq_rec_pack(&seq, v, rec);
+        if (num == 116u)
+            rec[SEQ_REC2_SIZE + 1u] = 0x99u;    /* song 1's entries 1 and 2: pattern 9 */
+        else {
+            rec[3] = (uint8_t)(SEQ_MAGIC2 >> 24);
+        }
+        H->save(rec, num == 116u ? SEQ_REC3_SIZE : SEQ_REC2_SIZE);
+        dirty = 0;
+    }
+    release();
+    init(h);
+}
+#endif
+
 static int init(const hb_host_t *h)
 {
     uint32_t k;
@@ -689,16 +1024,19 @@ static int init(const hb_host_t *h)
     seq_owns = 0;
     ac_init(&voice, SR);
     seq_clear(&seq);
-    if (load_record()) {
+    rec_from = load_record();
+    if (!rec_from) {                            /* none, or none good: the factory's patterns and song */
         struct { uint32_t magic; uint8_t v[N_CTL]; uint8_t pad[3]; } old;
         seq_clear(&seq);
-        seq_demo(&seq.pat[0]);
+        seq_factory(&seq);
         for (k = 0; k < N_CTL; k++)
             v[k] = CTL_DEF[k];
-        if (!H->load(&old, sizeof old) && old.magic == OLD_MAGIC)   /* round 1's record: its knobs */
+        if (!H->load(&old, sizeof old) && old.magic == OLD_MAGIC) {   /* round 1's record: its knobs */
+            rec_from = 1;
             for (k = 0; k < N_CTL; k++)
                 if (old.v[k] <= 127u)
                     v[k] = old.v[k];
+        }
     }
     for (k = 0; k < N_CTL; k++)
         post(EV_CTL, k, v[k]);
@@ -708,17 +1046,26 @@ static int init(const hb_host_t *h)
     wpass = wcur = 0;
     woct = 1;
     wacc = wsld = 0;
+    scur = 0;
     oct = 0;
     for (k = 0; k < 27u; k++)
         key_held[k] = 0;
+    for (k = 0; k < SEQ_STEPS; k++)
+        key_led[k] = 0xFFu;
     drawn_ok = 0;
     hb_play_entry(H, play_entry);
     H->log("acid1: TB-303-style bass and sequencer (ATEK303 voice, Open303)");
+#ifdef HB_SIM
+    H->log_u32("acid1 rec: loaded (3 ACD3, 2 ACD2, 1 ACD1 knobs, 0 factory) ", rec_from);
+    H->log_u32("acid1 header width (of 114) ", (uint32_t)H->text_w(0, "INT 200 S4 REC"));
+    sim_report();
+#endif
     return 0;
 }
 static void release(void)                       /* switched away: what was not saved yet is (the sound is cut) */
 {
     post(EV_ALLOFF, 0, 0);
+    key_leds_off();
     if (dirty)
         save_record();
 }

@@ -1,0 +1,121 @@
+# ACID1, round 3: song chaining at 125 BPM INT. Written through the panel: pattern 5, length 12, all NOTE C3 (UP);
+# pattern 6, length 16, all NOTE G1 (DOWN); song 2 = 6-5-6-5 (the song-write page). Played in SONG mode for two
+# passes: 2 x (16 + 12 + 16 + 12) = 112 steps, a note every 5294.1 frames with no gap and no extra step where one
+# pattern gives way to the next. The log's "acid1 step" lines give each note's frame (d= the distance from the last);
+# sim/onsets.py measures the same in the WAV:
+#   python3 modules/acid1/sim/onsets.py build/hbsim/song_int/sim.wav --bpm 125 --start-ms 3500
+# hbsim.py modules/acid1 modules/acid1/sim/song_int.txt --out build/hbsim/song_int
+0 phase setup
+200 bd 13
+250 enc 1 4
+300 enc 6 -4
+400 bd 1
+410 kd 7
+430 ku 7
+460 bd 1
+470 kd 7
+490 ku 7
+520 bd 1
+530 kd 7
+550 ku 7
+580 bd 1
+590 kd 7
+610 ku 7
+640 bd 1
+650 kd 7
+670 ku 7
+700 bd 1
+710 kd 7
+730 ku 7
+760 bd 1
+770 kd 7
+790 ku 7
+820 bd 1
+830 kd 7
+850 ku 7
+880 bd 1
+890 kd 7
+910 ku 7
+940 bd 1
+950 kd 7
+970 ku 7
+1000 bd 1
+1010 kd 7
+1030 ku 7
+1060 bd 1
+1070 kd 7
+1090 ku 7
+1200 enc 1 1
+1300 bd 0
+1310 kd 14
+1330 ku 14
+1360 bd 0
+1370 kd 14
+1390 ku 14
+1420 bd 0
+1430 kd 14
+1450 ku 14
+1480 bd 0
+1490 kd 14
+1510 ku 14
+1540 bd 0
+1550 kd 14
+1570 ku 14
+1600 bd 0
+1610 kd 14
+1630 ku 14
+1660 bd 0
+1670 kd 14
+1690 ku 14
+1720 bd 0
+1730 kd 14
+1750 ku 14
+1780 bd 0
+1790 kd 14
+1810 ku 14
+1840 bd 0
+1850 kd 14
+1870 ku 14
+1900 bd 0
+1910 kd 14
+1930 ku 14
+1960 bd 0
+1970 kd 14
+1990 ku 14
+2020 bd 0
+2030 kd 14
+2050 ku 14
+2080 bd 0
+2090 kd 14
+2110 ku 14
+2140 bd 0
+2150 kd 14
+2170 ku 14
+2200 bd 0
+2210 kd 14
+2230 ku 14
+2400 bd 13
+2500 bd 11
+2550 bd 3
+2600 enc 1 1
+2650 bd 13
+2700 kd 12
+2720 ku 12
+2750 kd 11
+2770 ku 11
+2800 kd 12
+2820 ku 12
+2850 kd 11
+2870 ku 11
+2900 shot
+3000 bd 13
+3050 cc 74 100
+3060 cc 71 30
+3100 shot
+3500 phase song2
+3500 bd 12
+5000 shot
+17000 bd 12
+17000 phase stop
+20500 phase stop_q
+21000 end

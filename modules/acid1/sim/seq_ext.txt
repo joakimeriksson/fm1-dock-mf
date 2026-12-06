@@ -10,6 +10,8 @@
 600 phase ext_clock_not_started
 1000 rt 250
 1000 phase ext100
+# (round 3: the header reads "EXT PLAY", no BPM; in sim.err the header's text is logged on each change)
+2000 shot
 9000 clk 140
 9000 phase ext140
 13000 rt 252

@@ -1,0 +1,68 @@
+# ACID1, round 3, piece (spec [[pieces]] 3): live panel keys (velocity 0 from the host: unaccented, as velocity 90)
+# with DECAY (CC 72) swept 0 -> 127, OCT- once (key k plays 41 + k); then pattern 1 plays and the same keys transpose
+# it (a key's note - 36: key 0 = F2 is +5, key 7 = C3 is +12, key 2 = G2 is +7, key 4 = A2 is +9; C2 would be none).
+# Listen for: the keys short at first, longer as DECAY rises, never accented; the pattern moving with each key.
+# hbsim.py modules/acid1 modules/acid1/sim/piece5.txt --out build/hbsim/piece5
+0 phase lead
+100 bd 0
+200 cc 72 0
+500 phase keys
+500 kd 4
+700 ku 4
+900 kd 7
+1100 ku 7
+1300 kd 11
+1500 ku 11
+1700 kd 4
+1900 ku 4
+2000 cc 72 32
+2100 kd 4
+2300 ku 4
+2500 kd 7
+2700 ku 7
+2900 kd 11
+3100 ku 11
+3300 kd 4
+3500 ku 4
+3600 cc 72 64
+3700 kd 4
+3900 ku 4
+4100 kd 7
+4300 ku 7
+4500 kd 11
+4700 ku 11
+4900 kd 4
+5100 ku 4
+5200 cc 72 96
+5300 kd 4
+5500 ku 4
+5700 kd 7
+5900 ku 7
+6100 kd 11
+6300 ku 11
+6500 kd 4
+6700 ku 4
+6800 cc 72 127
+6900 kd 4
+7100 ku 4
+7500 kd 7
+7700 ku 7
+8100 kd 11
+8300 ku 11
+8700 kd 4
+8900 ku 4
+10000 cc 72 51
+10500 phase transpose
+10500 bd 12
+12420 kd 0
+12500 ku 0
+14340 kd 7
+14420 ku 7
+16260 kd 2
+16340 ku 2
+18180 kd 4
+18260 ku 4
+20100 bd 12
+20100 phase stop
+23600 phase stop_q
+24100 end

@@ -1,0 +1,39 @@
+# ACID1, round 3: the note keys' LEDs as step LEDs, from a fresh init (the factory content). The module logs every
+# change under HB_SIM ("acid1 leds ms=T lit=STEP map=...": key F3 first, 1 lit, 2 glow, 0 off; sim.err).
+#   0.5 s   PLAY: pattern 1 (15 notes, a rest at step 10), INT 125, 2 bars; stop at 4.34 s
+#   5 s     SEQ page, SEL: SONG; PLAY: song 1 (1-1-2-2-3-3-4-1), 4 bars (pattern 1 twice, then pattern 2: its ties
+#           glow, its rest at step 8 is off); stop
+#   14 s    REC: song write (LEDs off); REC: back; SEL: PATTERN; SEQ: play page; REC: pattern write (the cursor lit),
+#           SELECT moves it 3 steps; REC: out (off)
+#   17 s    SEQ page, GLO: EXT; MIDI clock 125, FA: pattern 1 under the clock, 1 bar; FC
+# hbsim.py modules/acid1 modules/acid1/sim/leds.txt --out build/hbsim/leds
+0 phase lead
+300 cc 74 90
+500 phase pattern_int
+500 bd 12
+4340 bd 12
+4340 phase stopped
+5000 bd 11
+5100 bd 3
+5500 phase song_int
+5500 bd 12
+13180 bd 12
+13180 phase stopped2
+14000 bd 13
+14300 bd 13
+14400 bd 3
+14500 bd 11
+14600 bd 13
+14800 enc 0 1
+15000 enc 0 1
+15200 enc 0 1
+15500 bd 13
+17000 bd 11
+17100 bd 7
+17200 clk 125
+17500 phase pattern_ext
+17500 rt 250
+19500 rt 252
+19500 phase stopped3
+20000 clk 0
+21000 end
