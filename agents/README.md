@@ -148,6 +148,9 @@ you want, then add `next-round` (an operator's label, like the others):
      the same PR (`## Round k`, with its table). The PR's head must be a commit the factory pushed; someone else's
      commit on it stops the round (`needs-human`) before any agent runs. The PR's `fix-N` labels are cleared: the
      fixer's two tries start again.
+   - either way, a round's agents read `main`'s rules, tools and docs, with the module as the last round left it;
+     a stacked round merges `main` into the branch first (a merge commit, checked before any agent runs: a
+     conflict stops it).
    - **merged**: a new branch `agent/<dir>-r<k>` from `main` and a new draft PR. A released module's change must
      raise `version` in `module.cfg`, or the round stops.
    - closed without merging: `needs-human`.

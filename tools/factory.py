@@ -562,6 +562,30 @@ def manifest(root):
     return out
 
 
+def overlay(repo_dir, start, d, box):
+    """what a later round's triage and planner read: main's tree (the rules, the tools, the docs as they are now)
+    with modules/<d> as start has it (its open pull request's head). Its manifest"""
+    export(repo_dir, "origin/main", box)
+    remove_tree(box / "modules" / d)
+    data = subprocess.run(["git", "-C", str(repo_dir), "archive", "--format=tar", start, f"modules/{d}"],
+                          capture_output=True, check=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        t.extractall(box, filter="data")
+    return manifest(box)
+
+
+def merge_main(wt, k):
+    """a stacked round's branch takes main first (a merge commit, never a rebase): its agents and its check work
+    with today's rules and tools. Stop if it does not merge cleanly"""
+    r = S.sh("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", f"user.name={BOT[0]}",
+             "-c", f"user.email={BOT[1]}", "merge", "-q", "--no-edit", "--no-verify", "origin/main", cwd=wt,
+             check=False, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    if git("rev-parse", "-q", "--verify", "MERGE_HEAD", cwd=wt, check=False).strip():
+        git("merge", "--abort", cwd=wt, check=False)
+        raise Stop(f"round {k}: main does not merge cleanly into the pull request's branch ({str(r)[:200]}): an "
+                   "operator merges it by hand, or merges the pull request first")
+
+
 def inspect(sandbox, before, d, spec_toml=None):
     """the rules for what an agent leaves: [violation, ...]. Outside modules/<d>/ nothing may change (build/ and
     .DS_Store are ignored, never imported); inside, only regular, small, text files with plain names, no credential,
@@ -1254,7 +1278,9 @@ def do_round_triage(n, a):
         repo = clone(FACTORY_REPO)
         if p:
             fetch_pr(FACTORY_REPO, p["number"])
-        export(repo, start, box)
+            overlay(repo, start, d, box)                # main's rules and docs, the module as the PR has it
+        else:
+            export(repo, start, box)
         since = [c for c in cs if c["created_at"] > last["created_at"]]
         data = (fence("issue", f"{FACTORY_REPO}#{it['number']}: {it['title']}\n\n{it['body']}\n\n" + "\n\n".join(
             f"--- comment by {c['user']['login']}:\n{c['body']}" for c in since)) +
@@ -1378,6 +1404,11 @@ def round_base(n, ap):
             raise Stop(f"{FACTORY_REPO}#{p['number']} has commits the factory did not push (its head is "
                        f"{p['headRefOid'][:7]}): an operator decides before round {k} builds on them")
         fetch_pr(FACTORY_REPO, p["number"])
+        try:                                            # main merges in first (merge_main): find out before paying
+            git("merge-tree", "--write-tree", "origin/main", p["headRefOid"], cwd=clone(FACTORY_REPO))
+        except RuntimeError as e:
+            raise Stop(f"round {k}: main does not merge cleanly into {FACTORY_REPO}#{p['number']}'s branch "
+                       f"({str(e)[-200:]}): an operator merges it by hand first")
         return "stack", p["headRefName"], p["number"], p["headRefOid"]
     if not j:
         raise Stop(f"round {k}: no earlier round of this request has a pull request (in this Mac's records)")
@@ -1478,7 +1509,10 @@ def make_plan(n, ap, a, job, recheck, start=None, branch=None, g=None):
     job.set(spec=ap["sha"], dir=d, plan_spec=ap["sha"], plan_tries=tries + 1, phase="planning", request=n,
             branch=branch or f"agent/{d}", repo=FACTORY_REPO, round=k)
     box = HOME / "sandbox" / f"plan-{d}"
-    export(clone(FACTORY_REPO), start or f"origin/{a.base}", box)
+    if k > 1 and start and not start.startswith("origin/"):
+        overlay(clone(FACTORY_REPO), start, d, box)     # a stacked round: main's rules, the PR's module
+    else:
+        export(clone(FACTORY_REPO), start or f"origin/{a.base}", box)
     where = (f"\nRequest: #{n}, round {k}\nDirectory: modules/{d}/: the module as round {k - 1} left it, with round "
              f"{k - 1}'s spec.toml and PLAN.md. Plan the changes that bring it to this spec: the spec is the whole "
              "module after this round, not only what is new\n") if k > 1 else \
@@ -1566,6 +1600,8 @@ def do_builder(n, a):
                     branch=branch, repo=FACTORY_REPO, round=k, mode=mode, start=start, stack_pr=num)
             clone(FACTORY_REPO)
             wt = worktree(FACTORY_REPO, wt.name, start, branch if k == 1 else None)     # a later round: detached
+            if mode == "stack":
+                merge_main(wt, k)
             if k == 1 and (wt / "modules" / d).exists():
                 raise Stop(f"modules/{d} exists on {a.base} already")
             if k > 1 and not (wt / "modules" / d).is_dir():
