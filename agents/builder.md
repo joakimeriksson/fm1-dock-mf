@@ -41,6 +41,11 @@ rejected. Your account (below) says what this round changed.
 and why in your account. **Keep `build/progress.md` up to date** as you go: the step you are on, what passes,
 what fails and what you tried. If your run ends before you finish (time, cost), the next attempt starts from it.
 
+## The panel
+
+A module that takes the panel follows `docs/panel.md`: the LEDs tell the player what each button does on the page
+and what is playing. Quote the LED lines (`sim-leds.txt`) of a script that pages through the module in your account.
+
 ## Never
 
 Everything in `CLAUDE.md`'s "Never", and also: do not touch files outside `modules/<dir>/` (if the host, fm1-dock's

@@ -522,6 +522,12 @@ def check_sim(mdir, out, rep, session):
               ": CC123 ignored (the host leaves it to the module)"), warn=True)
     rep.check("voice stealing", sounds("steal"), f"sixteen notes held: peak {dbfs(lv['steal'][0]):.1f} dBFS")
     let_go("silent after stealing", "steal_release", "all sixteen let go", "a voice stuck after stealing")
+    leds = out / "sim" / "sim-leds.txt"
+    rows = leds.read_text().splitlines() if leds.is_file() else []
+    wrong = [x for x in rows if x.endswith((" audio", " bad"))]
+    if wrong:
+        rep.check("LEDs", False, f"{len(wrong)} LED calls from the audio interrupt or out of range, first: "
+                  f"'{wrong[0]}' (docs/panel.md; all in sim/sim-leds.txt)", warn=True)
     worst_dc = max(dcs, key=abs)
     if dbfs(abs(worst_dc)) > DC_DBFS:
         rep.check("DC offset", False, f"{worst_dc:+.0f} ({dbfs(abs(worst_dc)):.1f} dBFS) when silent: the host's "

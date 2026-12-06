@@ -98,7 +98,7 @@ def run(d, script=SCRIPT, out=None, timeout=600, packs=()):
     d = Path(d).resolve()
     out = Path(out or FACTORY / "build" / "hbsim" / d.name).resolve()
     (out / "obj").mkdir(parents=True, exist_ok=True)
-    for f in ("sim.wav", "sim.json", "sanitizer.txt", "sim.err"):
+    for f in ("sim.wav", "sim.json", "sanitizer.txt", "sim.err", "sim-leds.txt"):
         (out / f).unlink(missing_ok=True)
     lines, cfg = script_for(d, out, script, timeout)
     build = "\n".join(lines) + "\necho HBSIM_BUILT\n"

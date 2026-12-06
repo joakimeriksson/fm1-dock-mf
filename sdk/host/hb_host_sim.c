@@ -26,6 +26,9 @@
  *   T bd  ID / bu ID      button down / up (HB_BTN_*)
  *   T enc ID CLICKS       an encoder (HB_ENC_*)
  *   T shot                the screen to OUT-<T>.ppm
+ * Every LED the module changes is written to OUT-leds.txt as it happens: "MS NAME STATE", NAME a button (PLAY ...),
+ * a note key (K0 = F3 .. K26 = G5) or an SMK-37 button (X14 ..), STATE 0 off, 1 lit, 2 the glow; " audio" after it
+ * if it was set from render() or a realtime midi() (docs/panel.md: never), " bad" for an id or state out of range.
  *   T end                 stop here (the WAV ends at T)
  *
  * What it checks as it goes (OUT.json, per phase): the peak of what render() added; samples over full scale
@@ -152,7 +155,23 @@ static void h_cv_blit(int32_t x, int32_t y)
     for (int32_t j = 0; j < cv_h; j++)
         for (int32_t i = 0; i < cv_w; i++) px(fb, 240, 240, x + i, y + j, cv[j * cv_w + i]);
 }
-static void h_led(uint32_t id, uint32_t on) { (void)id; (void)on; }
+static FILE *ledf;                      /* OUT-leds.txt: each LED change (docs/panel.md) */
+static uint8_t led_now[256];
+static int in_audio;                    /* in render() or a realtime midi(): no LED belongs there */
+static void h_led(uint32_t id, uint32_t on)
+{
+    static const char *const btn[] = {"OCT-", "OCT+", "FX", "SEL", "ENV", "LFO", "EDIT", "GLO", "HOME", "SAVE",
+                                      "ARP", "SEQ", "PLAY", "REC"};
+    char name[16];
+    int bad = on > 2u;
+    if (id < 14u) snprintf(name, sizeof name, "%s", btn[id]);
+    else if (id < 14u + 27u) snprintf(name, sizeof name, "K%u", (unsigned)(id - 14u));
+    else if (id >= 0x80u + 14u && id <= 0x80u + 17u) snprintf(name, sizeof name, "X%u", (unsigned)(id - 0x80u));
+    else { snprintf(name, sizeof name, "id%u", (unsigned)id); bad = 1; }
+    if (!ledf || (!bad && !in_audio && led_now[id & 255u] == on)) return;
+    led_now[id & 255u] = (uint8_t)(on > 2u ? 2u : on);
+    fprintf(ledf, "%u %s %u%s%s\n", (unsigned)now_ms, name, (unsigned)on, in_audio ? " audio" : "", bad ? " bad" : "");
+}
 static uint32_t h_rand(void) { rnd = rnd * 1664525u + 1013904223u; return rnd; }
 static int h_load(void *p, uint32_t n)
 {
@@ -364,6 +383,8 @@ int main(int argc, char **argv)
     if (getenv("KK_BOARD") && !strcmp(getenv("KK_BOARD"), "smk37")) HOST.board = HB_BOARD_SMK37;
     sc = fopen(argv[2], "r");
     if (!sc) { perror(argv[2]); return 2; }
+    snprintf(wavname, sizeof wavname, "%s-leds.txt", argv[1]);
+    ledf = fopen(wavname, "w");
     snprintf(wavname, sizeof wavname, "%s.wav", argv[1]);
     wav = fopen(wavname, "wb");
     if (!wav) { perror(wavname); return 2; }
@@ -392,12 +413,14 @@ int main(int argc, char **argv)
         while (frames < (uint64_t)t * 44100u / 1000u) {
             int32_t blk[512 + GUARD] = {0};
             clock_t c0;
+            in_audio = 1;
             while (clk_every > 0 && clk_next < frames + 256) { if (m->midi) m->midi(0xF8, 0, 0); clk_next += clk_every; }
             c0 = clock();
             in_call = "render";
             alarm(WATCHDOG_S);
             m->render(blk, 256);
             alarm(0);
+            in_audio = 0;
             double dt = (double)(clock() - c0) / CLOCKS_PER_SEC * 1e3;
             if (dt > worst) worst = dt;
             if (dt > ph[nph - 1].worst_ms) ph[nph - 1].worst_ms = dt;
@@ -452,6 +475,7 @@ int main(int argc, char **argv)
     wav_header(wav, frames);
     fclose(wav);
     stats_json(argv[1], frames, 0);
+    if (ledf) fclose(ledf);
     printf("%s: %.2f s, peak %lld (%.1f dBFS), %d samples over full scale, render worst %.3f ms avg %.3f ms a block (host)\n",
            wavname, frames / 44100.0, (long long)peak, peak ? 20 * __builtin_log10(peak / 32767.0) : -120.0, clipped, worst,
            nblocks ? total / nblocks : 0);

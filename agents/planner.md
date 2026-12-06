@@ -28,7 +28,10 @@ step. Say which of the previous round's `[[accept]]` checks and budgets the chan
    each `[design]` and `[controls]` entry. For each, say how the module meets it and how the builder can see that
    it does (which check, which line of `report.json`, which `hbsim.py` script). Estimate CPU, RAM and flash from the
    sources you read (sizes of state and tables, work per frame), and say they are estimates.
-4. Order the work so that the check can run early: a module that builds and sounds first, then each feature, the
+4. If the module takes the panel, plan its LEDs page by page, as `docs/panel.md` says: which buttons glow, which
+   are lit and when, what the keys show (16 steps on the lower row), and a harness script whose `sim-leds.txt`
+   shows it.
+5. Order the work so that the check can run early: a module that builds and sounds first, then each feature, the
    check after each step.
 
 ## What you give back
