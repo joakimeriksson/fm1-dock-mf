@@ -11,24 +11,28 @@
  *                out (on the SEQ page in SONG mode: song write); SEQ the sequencer page in / out
  *   play         keys play (OCT- / OCT+ the octave); while the sequencer plays a key transposes it (C2 = none)
  *                SELECT ACCENT   ALGORITHM TUNING (+-12 st)   PRESETS SLIDE (EDIT held: EXTRAS)
+ * "Step keys" are the 16 lower-row (white) keys F3 G3 A3 B3 C4 D4 E4 F4 G4 A4 B4 C5 D5 E5 F5 G5 (docs/panel.md);
+ * fewer choices (8 patterns, 4 songs) are the first of them.
  *   SEQ page     SELECT TEMPO (60-200 BPM)   ALGORITHM PATTERN (1-8, changes at the pattern's end), in SONG mode
  *                the SONG (1-4, from the next start)   PRESETS LENGTH (1-16; PATTERN mode)
+ *                step keys 1-8 pick the pattern (SONG mode: 1-4 the song)
  *                GLO the clock: INT / EXT (MIDI clock)   SEL the play mode: PATTERN / SONG (it stops first)
- *   song write   SELECT the entry (the last place, +, appends)   ALGORITHM the song   keys C4..G4 write pattern 1..8
- *                at the entry (overwrite, or append at +) and go on   ENV insert a copy of the entry (pattern 1 at +)
- *                LFO delete the entry   EDIT held + LFO clear the song   REC or SEQ back to the SEQ page
+ *   song write   SELECT the entry (the last place, +, appends)   ALGORITHM the song   step keys 1-8 write pattern 1..8
+ *                at the entry (overwrite, or append at +) and go on; EDIT held: step keys 1-4 pick the song
+ *                ENV insert a copy of the entry (pattern 1 at +)   LFO delete the entry   EDIT held + LFO clear the
+ *                song   REC or SEQ back to the SEQ page; MIDI Start and Continue are ignored on this page
  *   REC (write)  SELECT the step   ALGORITHM the pattern   PRESETS the length   SEQ the pass: pitch / time
- *                pitch pass: keys C4..C5 write the step's key (heard) and go on; OCT- DOWN, OCT+ UP, ENV ACCENT,
- *                  LFO SLIDE are toggled first and written with the key
- *                time pass: C4 NOTE, D4 TIE, E4 REST, and on
+ *                EDIT held: step keys 1-8 pick the pattern
+ *                pitch pass: keys C4..C5 write the step's key (heard) and go on; DOWN (F#3 or OCT-), UP (G#3 or
+ *                  OCT+), ACCENT (C#5 or ENV), SLIDE (D#5 or LFO) are toggled first and written with the key
+ *                time pass: a step key moves the cursor; F#3 NOTE, G#3 TIE, A#3 REST, and on
  *   MIDI         CC 3 tuning, 5 slide time, 70 wave, 71 resonance, 72 decay, 74 cutoff, 75 env mod, 76 accent,
  *                77 extras (drift, DAC error, OTA and output saturation; 0 off), 64 sustain, 120 / 123 all off;
  *                FA start, FB continue, FC stop, F8 the clock in EXT (6 a step); a note while the sequencer plays
  *                transposes it; in SONG mode FA starts the picked song at entry 1, step 1, FB continues from the entry
  *                and the step where it stopped
- *   key LEDs     F3..A#4 (the first 16 keys) are the steps, as the 303's step LEDs: while a pattern or a song plays,
- *                the step playing is lit, the pattern's other note (and tie) steps glow, rests and steps past its
- *                length are off; in pattern write the same with the cursor lit; otherwise off
+ *   LEDs         (btn_leds, key_leds) dark: does nothing here; glow: does something here; lit: on. On the play
+ *                page the step keys are the 303's step LEDs while a pattern or a song plays
  * The patterns, the songs, the tempo and the knobs are kept in the module's record ("ACD3", 222 bytes; round 2's
  * "ACD2" is read for its knobs and patterns, with the demo song added), saved when nothing sounds.
  * Threads: the main loop (note, cc, ui, draw) queues events and writes the patterns; render() takes the events, runs
@@ -66,7 +70,7 @@ static uint32_t dirty, t_save, edit_held;
 static seq_t seq;
 
 /* ---------------------------------------------------------------- the event ring: main loop -> render --- */
-enum { EV_ON = 1, EV_OFF, EV_CTL, EV_PEDAL, EV_ALLOFF, EV_START, EV_STOP };
+enum { EV_ON = 1, EV_OFF, EV_CTL, EV_PEDAL, EV_ALLOFF, EV_START, EV_STOP, EV_MODE };
 #define RING 64u
 static volatile uint32_t ring[RING];
 static volatile uint32_t r_head;                /* written by the main loop only */
@@ -168,6 +172,10 @@ static void take(uint32_t e)
     case EV_STOP:
         seq_stop(&seq);
         break;
+    case EV_MODE:                               /* SEL: PATTERN / SONG, in the same event that stops the sequencer */
+        seq_stop(&seq);
+        seq.mode = (uint8_t)(b ? SEQ_MSONG : SEQ_MPAT);
+        break;
     case EV_CTL:
         if (a < N_CTL)
             ac_set(&voice, CTL_PARAM[a], (float)b * (1.0f / 127.0f));
@@ -201,7 +209,7 @@ static void voice_out(int32_t *out, uint32_t m)  /* m (<= BLOCK) frames of the v
 #ifdef HB_SIM
 /* the harness only: each sequencer note's frame (since init), its distance from the last, the pattern.step sounding,
  * and the note, in the log: what sim/onsets.py measures in the WAV, from the sequencer's side */
-static uint32_t sim_frames, sim_last;
+static uint32_t sim_frames, sim_last, sim_hash = 2166136261u, sim_n;   /* every step line: a hash and a count */
 static char *sim_u(char *q, uint32_t x)
 {
     char b[10];
@@ -226,6 +234,9 @@ static void sim_step(uint32_t f, uint32_t note)
     *q++ = ' '; *q++ = 'n'; *q++ = '=';
     sim_u(q, note);
     sim_last = f;
+    for (q = t; *q; q++)
+        sim_hash = (sim_hash ^ (uint8_t)*q) * 16777619u;
+    sim_n++;
     H->log(t);
 }
 #endif
@@ -278,12 +289,17 @@ static void cc(uint32_t ch, uint32_t num, uint32_t val);
 #ifdef HB_SIM
 static void sim_cc(uint32_t num);
 #endif
+static uint32_t page;                           /* the page open (the main loop's; midi() reads it) */
+enum { PG_PLAY, PG_SEQ, PG_WRITE, PG_SONGW };
 static void midi(uint32_t st, uint32_t d1, uint32_t d2)
 {
     switch (st) {
     case 0xF8u: seq_clock(&seq); return;
-    case 0xFAu: seq_start(&seq, 1); return;
-    case 0xFBu: seq_start(&seq, 0); return;
+    case 0xFAu:                                 /* Start and Continue: not while a song is being written */
+    case 0xFBu:
+        if (VR(page) != PG_SONGW)
+            seq_start(&seq, st == 0xFAu);
+        return;
     case 0xFCu: seq_stop(&seq); return;
     default: break;
     }
@@ -296,8 +312,8 @@ static void midi(uint32_t st, uint32_t d1, uint32_t d2)
 }
 
 /* ---------------------------------------------------------------- the main loop's side --- */
-enum { PG_PLAY, PG_SEQ, PG_WRITE, PG_SONGW };
-static uint32_t page, wpass, wcur, woct = 1, wacc, wsld, scur;
+static uint32_t wpass, wcur, woct = 1, wacc, wsld, scur;
+static uint32_t mode_want;                      /* SEL's play mode, ahead of seq.mode until render() takes EV_MODE */
 static int32_t oct;
 static uint8_t key_held[27];                    /* the note each panel key plays + 1 */
 
@@ -376,17 +392,53 @@ static void sw_delete(uint32_t at)
     if (scur > *n)
         scur = *n;
 }
+/* the 16 steps (and the choices of 8 patterns, 4 songs) on the lower row, the "white" keys (docs/panel.md) */
+static const uint8_t STEP_KEY[16] = {0, 2, 4, 6, 7, 9, 11, 12, 14, 16, 18, 19, 21, 23, 24, 26};
+static int step_of_key(uint32_t k)              /* the step 0..15, or -1 for an upper-row key */
+{
+    int i;
+    for (i = 0; i < 16; i++)
+        if (STEP_KEY[i] == k)
+            return i;
+    return -1;
+}
+/* the upper row's functions in pattern write: the pitch pass's toggles, the time pass's times */
+enum { K_DOWN = 1, K_UP = 3, K_ACC = 20, K_SLD = 22, K_NOTE = 1, K_TIE = 3, K_REST = 5 };
+#define PITCH_K0 7u                             /* the pitch pass's octave: C4 (key 7) .. C5 (key 19) */
 static void key_down(uint32_t k, int32_t arg)
 {
     uint32_t n;
-    if (page == PG_SONGW) {                     /* C4..G4: pattern 1..8 at the entry */
+    int s = step_of_key(k);
+    if (page == PG_SEQ) {                       /* the keys choose: pattern 1-8, or in SONG mode song 1-4 */
+        if (mode_want == SEQ_MSONG) {
+            if (s >= 0 && s < (int)SEQ_SONGS) {
+                seq.song_pick = (uint8_t)s;     /* from the next start */
+                touch();
+            }
+        } else if (s >= 0 && s < (int)SEQ_PATS) {
+            seq.next = (uint8_t)s;
+            if (wcur >= wpat()->len)
+                wcur = 0;
+            touch();
+        }
+        return;
+    }
+    if (page == PG_SONGW) {                     /* the first 8 step keys: pattern 1..8 at the entry */
         uint8_t *len = sw_len();
-        if (k < 7u || k > 14u)
+        if (edit_held) {                        /* EDIT held: the first 4 pick the song */
+            if (s >= 0 && s < (int)SEQ_SONGS) {
+                seq.song_pick = (uint8_t)s;
+                scur = 0;
+                touch();
+            }
+            return;
+        }
+        if (s < 0 || s >= (int)SEQ_PATS)
             return;
         if (scur < *len)
-            sw_song()[scur] = (uint8_t)(k - 7u);
+            sw_song()[scur] = (uint8_t)s;
         else if (*len < SEQ_SONG_MAX)
-            sw_insert(*len, k - 7u);
+            sw_insert(*len, (uint32_t)s);
         else
             return;
         scur = scur + 1u > *len ? *len : scur + 1u;     /* on: the next entry, or + */
@@ -397,23 +449,40 @@ static void key_down(uint32_t k, int32_t arg)
     }
     if (page == PG_WRITE) {
         seq_pat_t *p = wpat();
+        if (edit_held) {                        /* EDIT held: the first 8 step keys pick the pattern to write */
+            if (s >= 0 && s < (int)SEQ_PATS) {
+                seq.next = (uint8_t)s;
+                wcur = 0;
+                touch();
+            }
+            return;
+        }
         if (wcur >= p->len)
             wcur = 0;
-        if (wpass == 0) {
-            if (k < 7u || k > 19u)
+        if (wpass == 0) {                       /* the pitch pass: the step is SELECT's */
+            if (k == K_DOWN) { woct = woct == 0 ? 1 : 0; return; }
+            if (k == K_UP) { woct = woct == 2 ? 1 : 2; return; }
+            if (k == K_ACC) { wacc ^= 1u; return; }
+            if (k == K_SLD) { wsld ^= 1u; return; }
+            if (k < PITCH_K0 || k > PITCH_K0 + 12u)
                 return;
-            p->pitch[wcur] = SEQ_PITCH(k - 7u, woct, wacc, wsld);
+            p->pitch[wcur] = SEQ_PITCH(k - PITCH_K0, woct, wacc, wsld);
             if (p->time[wcur] == SEQ_REST)      /* a pitch written to a rest makes it a note */
                 p->time[wcur] = SEQ_NOTE;
-            n = (uint32_t)(36 + 12 * ((int32_t)woct - 1) + (int32_t)k - 7);
+            n = (uint32_t)(36 + 12 * ((int32_t)woct - 1) + (int32_t)(k - PITCH_K0));
             post(EV_ON, n, wacc ? 127u : 90u);  /* heard while the key is held */
             key_held[k] = (uint8_t)(n + 1u);
             woct = 1;
             wacc = wsld = 0;
-        } else {
-            if (k == 7u) p->time[wcur] = SEQ_NOTE;
-            else if (k == 9u) p->time[wcur] = SEQ_TIE;
-            else if (k == 11u) p->time[wcur] = SEQ_REST;
+        } else {                                /* the time pass: a step key moves the cursor */
+            if (s >= 0) {
+                if ((uint32_t)s < p->len)
+                    wcur = (uint32_t)s;
+                return;
+            }
+            if (k == K_NOTE) p->time[wcur] = SEQ_NOTE;
+            else if (k == K_TIE) p->time[wcur] = SEQ_TIE;
+            else if (k == K_REST) p->time[wcur] = SEQ_REST;
             else return;
         }
         w_next();
@@ -467,14 +536,14 @@ static void enc(uint32_t id, int32_t arg)
         else
             wcur = (uint32_t)clampi((int32_t)wcur + arg, 0, p->len - 1);
     } else if (id == HB_ENC_ALGORITHM) {
-        if (page == PG_SEQ && seq.mode == SEQ_MSONG)    /* the song: from the next start */
+        if (page == PG_SEQ && mode_want == SEQ_MSONG)   /* the song: from the next start */
             seq.song_pick = (uint8_t)clampi(seq.song_pick + arg, 0, SEQ_SONGS - 1);
         else
             seq.next = (uint8_t)clampi(seq.next + arg, 0, SEQ_PATS - 1);
         if (wcur >= wpat()->len)
             wcur = 0;
     } else if (id == HB_ENC_PRESETS) {
-        if (page == PG_SEQ && seq.mode == SEQ_MSONG)
+        if (page == PG_SEQ && mode_want == SEQ_MSONG)
             return;
         p->len = (uint8_t)clampi(p->len + arg, 1, SEQ_STEPS);
         if (wcur >= p->len)
@@ -518,7 +587,7 @@ static void ui(uint32_t ev, int32_t arg)
                 page = PG_PLAY;
             else if (page == PG_SONGW)
                 page = PG_SEQ;
-            else if (page == PG_SEQ && seq.mode == SEQ_MSONG) {   /* song write */
+            else if (page == PG_SEQ && mode_want == SEQ_MSONG) {  /* song write */
                 post(EV_STOP, 0, 0);
                 page = PG_SONGW;
                 scur = 0;
@@ -546,32 +615,33 @@ static void ui(uint32_t ev, int32_t arg)
             }
             break;
         case HB_BTN_SEL:
-            if (page == PG_SEQ) {               /* PATTERN / SONG: stopped first */
-                post(EV_STOP, 0, 0);
-                seq.mode = seq.mode == SEQ_MSONG ? SEQ_MPAT : SEQ_MSONG;
+            if (page == PG_SEQ) {               /* PATTERN / SONG: render() stops, then switches, in one event */
+                mode_want = mode_want == SEQ_MSONG ? SEQ_MPAT : SEQ_MSONG;
+                post(EV_MODE, 0, mode_want);
                 touch();
             }
             break;
         case HB_BTN_OCT_DOWN:
-            if (page == PG_WRITE) woct = woct == 0 ? 1 : 0;
-            else if (oct > -2) oct--;
+            if (page == PG_WRITE) { if (!wpass) woct = woct == 0 ? 1 : 0; }
+            else if (page == PG_PLAY && oct > -2) oct--;
             break;
         case HB_BTN_OCT_UP:
-            if (page == PG_WRITE) woct = woct == 2 ? 1 : 2;
-            else if (oct < 2) oct++;
+            if (page == PG_WRITE) { if (!wpass) woct = woct == 2 ? 1 : 2; }
+            else if (page == PG_PLAY && oct < 2) oct++;
             break;
         case HB_BTN_ENV:
-            if (page == PG_WRITE)
-                wacc ^= 1u;
+            if (page == PG_WRITE) {
+                if (!wpass) wacc ^= 1u;
+            }
             else if (page == PG_SONGW) {        /* insert: a copy of the entry, pattern 1 at + */
                 sw_insert(scur, scur < *sw_len() ? sw_song()[scur] : 0u);
                 touch();
             }
             break;
         case HB_BTN_LFO:
-            if (page == PG_WRITE)
-                wsld ^= 1u;
-            else if (page == PG_SONGW) {
+            if (page == PG_WRITE) {
+                if (!wpass) wsld ^= 1u;
+            } else if (page == PG_SONGW) {
                 if (edit_held) {                /* EDIT + LFO: the song cleared */
                     while (*sw_len())
                         sw_delete(0);
@@ -593,7 +663,7 @@ static void ui(uint32_t ev, int32_t arg)
 
 /* ---------------------------------------------------------------- the screen --- */
 static const char *const NN[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-static uint32_t drawn_ok, drawn_box[8], drawn_head, drawn_strip, drawn_info, drawn_help, drawn_led;
+static uint32_t drawn_ok, drawn_box[8], drawn_head, drawn_strip, drawn_info, drawn_help;
 
 static char *put_s(char *p, const char *s) { while (*s) *p++ = *s++; *p = 0; return p; }
 static char *put_i(char *p, int32_t x)
@@ -671,7 +741,7 @@ static void draw_boxes(void)
         } else {
             static const char *const SN[4] = {"TEMPO", "PATTERN", "LENGTH", "CLOCK"};
             static const char *const WN[4] = {"STEP", "PATTERN", "LENGTH", "PASS"};
-            uint32_t song = page == PG_SEQ && seq.mode == SEQ_MSONG;
+            uint32_t song = page == PG_SEQ && mode_want == SEQ_MSONG;
             name = page == PG_SEQ ? SN[k - 4u] : WN[k - 4u];
             if (song && k == 5u) name = "SONG";
             if (song && k == 6u) name = "ENTRIES";
@@ -748,80 +818,124 @@ static void draw_strip(uint32_t running, uint32_t pos)
         H->fill(x, 40, 13, 4, i == mark ? (page == PG_WRITE ? C_RED : C_ACC) : C_BLACK);
     }
 }
-static void lights(uint32_t running)
+/* ---------------------------------------------------------------- the LEDs (docs/panel.md) --- */
+/* 0 dark (does nothing here), 2 the glow (does something here), 1 lit (its state is on). Set from draw() only, each
+ * sent only when it changes (the caches; 0xFF: unknown, sent again), all off at release(). HOME is the host's. */
+#define N_BTN 14u
+#define N_KEY 27u
+#define L_OFF 0u
+#define L_ON 1u
+#define L_GLOW 2u
+static uint8_t btn_led[N_BTN], key_led[N_KEY];
+static uint32_t lit_if(uint32_t on) { return on ? L_ON : L_GLOW; }
+static void btn_leds(uint32_t running)
 {
-    uint32_t w = page == PG_WRITE, sw = page == PG_SONGW, sig;
-    uint32_t dn = w ? woct == 0 : oct < 0, up = w ? woct == 2 : oct > 0;
-    sig = 0x80000000u | (v[CTL_WAVE] >= 64u) | running << 1 | (w || sw) << 2 |
-          (page == PG_SEQ || sw || (w && wpass)) << 3 | (seq.src == SEQ_EXT) << 4 | dn << 5 | up << 6 |
-          (w && wacc) << 7 | (w && wsld) << 8 | (seq.mode == SEQ_MSONG) << 9;
-    if (sig == drawn_led)
-        return;
-    drawn_led = sig;
-    H->led(HB_BTN_FX, sig & 1u);
-    H->led(HB_BTN_SEL, sig >> 9 & 1u);
-    H->led(HB_BTN_PLAY, sig >> 1 & 1u);
-    H->led(HB_BTN_REC, sig >> 2 & 1u);
-    H->led(HB_BTN_SEQ, sig >> 3 & 1u);
-    H->led(HB_BTN_GLO, sig >> 4 & 1u);
-    H->led(HB_BTN_OCT_DOWN, sig >> 5 & 1u);
-    H->led(HB_BTN_OCT_UP, sig >> 6 & 1u);
-    H->led(HB_BTN_ENV, sig >> 7 & 1u);
-    H->led(HB_BTN_LFO, sig >> 8 & 1u);
+    uint8_t want[N_BTN];
+    uint32_t i, w = page == PG_WRITE, pitch = w && !wpass, sw = page == PG_SONGW, sq = page == PG_SEQ;
+    want[HB_BTN_FX] = (uint8_t)lit_if(v[CTL_WAVE] >= 64u);            /* SAW / SQUARE: lit on SQUARE */
+    want[HB_BTN_ARP] = L_GLOW;                                        /* all notes off (and stop) */
+    want[HB_BTN_PLAY] = (uint8_t)lit_if(running);
+    want[HB_BTN_REC] = (uint8_t)lit_if(w || sw);
+    want[HB_BTN_SEQ] = (uint8_t)lit_if(sq || (w && wpass));          /* the SEQ page; in write, the time pass */
+    want[HB_BTN_SEL] = (uint8_t)(sq ? lit_if(mode_want == SEQ_MSONG) : L_OFF);
+    want[HB_BTN_GLO] = (uint8_t)(sq ? lit_if(seq.src == SEQ_EXT) : L_OFF);
+    want[HB_BTN_OCT_DOWN] = (uint8_t)(page == PG_PLAY ? lit_if(oct < 0) : pitch ? lit_if(woct == 0) : L_OFF);
+    want[HB_BTN_OCT_UP] = (uint8_t)(page == PG_PLAY ? lit_if(oct > 0) : pitch ? lit_if(woct == 2) : L_OFF);
+    want[HB_BTN_ENV] = (uint8_t)(pitch ? lit_if(wacc) : sw ? L_GLOW : L_OFF);   /* ACCENT; song write: insert */
+    want[HB_BTN_LFO] = (uint8_t)(pitch ? lit_if(wsld) : sw ? L_GLOW : L_OFF);   /* SLIDE; song write: delete */
+    want[HB_BTN_EDIT] = (uint8_t)(sq ? L_OFF : lit_if(edit_held));
+    want[HB_BTN_SAVE] = L_OFF;
+    for (i = 0; i < N_BTN; i++) {
+        if (i == HB_BTN_HOME || want[i] == btn_led[i])
+            continue;
+        H->led(i, want[i]);
+        btn_led[i] = want[i];
+    }
 }
-/* the note keys' LEDs as the 303's step LEDs: key i (F3 + i) is step i; 1 the step playing (or the write cursor),
- * 2 a note or tie step of the pattern, 0 a rest, a step past its length, or nothing playing. Only changes are sent. */
-static uint8_t key_led[SEQ_STEPS];
-static void key_leds(uint32_t running, uint32_t pos)
-{
-    const seq_pat_t *p = 0;
-    uint32_t i, mark = 99u, chg = 0;
-    if (running) {
-        p = &seq.pat[(pos >> 8) & 7u];
-        mark = pos & 15u;
-    } else if (page == PG_WRITE) {
-        p = wpat();
-        mark = wcur;
-    }
-    for (i = 0; i < SEQ_STEPS; i++) {
-        uint32_t st = !p ? 0u : i == mark ? 1u : i < p->len && p->time[i] != SEQ_REST ? 2u : 0u;
-        if (st != key_led[i]) {
-            H->led(HB_LED_KEY(i), st);
-            key_led[i] = (uint8_t)st;
-            chg = 1;
-        }
-    }
-#ifdef HB_SIM
-    if (chg) {                                  /* the harness's record of the LEDs: the time, the lit key, the map */
-        char t[64], *q = put_s(t, "acid1 leds ms=");
-        uint32_t ms = H->ms(), d = 100000u, lit = 0;
-        for (; d; d /= 10u)
-            *q++ = (char)('0' + ms / d % 10u);
-        for (i = 0; i < SEQ_STEPS; i++)
-            if (key_led[i] == 1u)
-                lit = i + 1u;
-        q = put_s(q, " lit=");
-        q = put_i(q, (int32_t)lit);
-        q = put_s(q, " map=");
-        for (i = 0; i < SEQ_STEPS; i++)
-            *q++ = (char)('0' + key_led[i]);
-        *q = 0;
-        H->log(t);
-    }
-#else
-    (void)chg;
-#endif
-}
-static void key_leds_off(void)
+/* the keys: one meaning per key on each page, and the LEDs show it.
+ *   play page, playing      the steps on the lower row: the step sounding lit, note and tie steps glow (a tie holds a
+ *                           note), rests and steps past the length dark; stopped: all dark
+ *   SEQ page                the choice: patterns 1-8 (SONG mode songs 1-4) on the first lower-row keys glow, the one
+ *                           picked lit (the choice is shown while playing too: the steps are the play page's)
+ *   write, EDIT held        patterns 1-8, the one written lit
+ *   write, pitch pass       the pitch octave C4..C5 glows, the step's pitch lit; DOWN UP ACCENT SLIDE (F#3 G#3 C#5 D#5)
+ *                           glow, lit while set for the step at the cursor
+ *   write, time pass        the steps as in play, the cursor lit; NOTE TIE REST (F#3 G#3 A#3) glow, the step's lit
+ *   song write              patterns 1-8, the entry's lit (none at +); EDIT held: songs 1-4, the one picked lit */
+static void steps_want(uint8_t *want, const seq_pat_t *p, uint32_t mark)
 {
     uint32_t i;
-    for (i = 0; i < SEQ_STEPS; i++) {
-        H->led(HB_LED_KEY(i), 0);
-        key_led[i] = 0;
+    for (i = 0; i < SEQ_STEPS; i++)
+        want[STEP_KEY[i]] = (uint8_t)(i == mark ? L_ON : i < p->len && p->time[i] != SEQ_REST ? L_GLOW : L_OFF);
+}
+static void choice_want(uint8_t *want, uint32_t n, uint32_t pick)
+{
+    uint32_t i;
+    for (i = 0; i < n; i++)
+        want[STEP_KEY[i]] = (uint8_t)(i == pick ? L_ON : L_GLOW);
+}
+static void key_leds(uint32_t running, uint32_t pos)
+{
+    uint8_t want[N_KEY];
+    uint32_t i;
+    for (i = 0; i < N_KEY; i++)
+        want[i] = L_OFF;
+    if (page == PG_PLAY) {
+        if (running)
+            steps_want(want, &seq.pat[(pos >> 8) & 7u], pos & 15u);
+    } else if (page == PG_SEQ) {
+        if (mode_want == SEQ_MSONG)
+            choice_want(want, SEQ_SONGS, seq.song_pick);
+        else
+            choice_want(want, SEQ_PATS, seq.next);
+    } else if (page == PG_SONGW) {
+        if (edit_held)
+            choice_want(want, SEQ_SONGS, seq.song_pick);
+        else
+            choice_want(want, SEQ_PATS, scur < *sw_len() ? sw_song()[scur] : 99u);
+    } else if (edit_held) {
+        choice_want(want, SEQ_PATS, seq.next);
+    } else {
+        const seq_pat_t *p = wpat();
+        uint32_t c = wcur < p->len ? wcur : 0u;
+        if (!wpass) {
+            for (i = 0; i <= 12u; i++)
+                want[PITCH_K0 + i] = L_GLOW;
+            want[PITCH_K0 + SEQ_KEY(p->pitch[c])] = L_ON;
+            want[K_DOWN] = (uint8_t)lit_if(woct == 0);
+            want[K_UP] = (uint8_t)lit_if(woct == 2);
+            want[K_ACC] = (uint8_t)lit_if(wacc);
+            want[K_SLD] = (uint8_t)lit_if(wsld);
+        } else {
+            steps_want(want, p, c);
+            want[K_NOTE] = (uint8_t)lit_if(p->time[c] == SEQ_NOTE);
+            want[K_TIE] = (uint8_t)lit_if(p->time[c] == SEQ_TIE);
+            want[K_REST] = (uint8_t)lit_if(p->time[c] == SEQ_REST);
+        }
     }
-#ifdef HB_SIM
-    H->log("acid1 leds release: all off");
-#endif
+    for (i = 0; i < N_KEY; i++)
+        if (want[i] != key_led[i]) {
+            H->led(HB_LED_KEY(i), want[i]);
+            key_led[i] = want[i];
+        }
+}
+static void leds_unknown(void)                  /* a full redraw: every LED sent again */
+{
+    uint32_t i;
+    for (i = 0; i < N_BTN; i++)
+        btn_led[i] = 0xFFu;
+    for (i = 0; i < N_KEY; i++)
+        key_led[i] = 0xFFu;
+}
+static void leds_off(void)
+{
+    uint32_t i;
+    for (i = 0; i < N_KEY; i++)
+        H->led(HB_LED_KEY(i), L_OFF);
+    for (i = 0; i < N_BTN; i++)
+        if (i != HB_BTN_HOME)
+            H->led(i, L_OFF);
+    leds_unknown();
 }
 static void save_record(void)
 {
@@ -829,10 +943,20 @@ static void save_record(void)
     H->save(rec, REC_SIZE);
     dirty = 0;
 }
+static const char *help_line(uint32_t pg, uint32_t pass, uint32_t song)
+{
+    if (pg == PG_WRITE)
+        return pass ? "STEP  F# NOTE G# TIE A# REST" : "C4-C5 F#DN G#UP C#ACC D#SLD";
+    if (pg == PG_SONGW)
+        return "KEYS 1-8 PAT  EDIT+KEY SONG";
+    if (pg == PG_SEQ)
+        return song ? "KEYS SONG  SEL PAT  REC SONG" : "KEYS PAT  SEL SONG  GLO CLK";
+    return "SEQ PAGE  REC WRITE";
+}
 static void draw(uint32_t full)
 {
     uint32_t pl = playing, running = VR(seq.running), pos = seq.pos, sig, k;
-    uint32_t wr = page == PG_WRITE || page == PG_SONGW, song = seq.mode == SEQ_MSONG;
+    uint32_t wr = page == PG_WRITE || page == PG_SONGW, song = mode_want == SEQ_MSONG;
     char t[32], *q;
     if (full || !drawn_ok) {
         H->fill(0, 0, 240, 240, C_BLACK);
@@ -840,9 +964,8 @@ static void draw(uint32_t full)
         H->fill(0, 48, 240, 2, C_ACC);
         for (k = 0; k < 8u; k++)
             drawn_box[k] = 0;
-        for (k = 0; k < SEQ_STEPS; k++)
-            key_led[k] = 0xFFu;                 /* the key LEDs sent again */
-        drawn_head = drawn_strip = drawn_info = drawn_help = drawn_led = 0;
+        leds_unknown();                         /* the LEDs sent again */
+        drawn_head = drawn_strip = drawn_info = drawn_help = 0;
         drawn_ok = 1;
     }
     /* the header: the wave, the clock (INT and its tempo; EXT alone: the clock is MIDI's), the song, the transport */
@@ -921,23 +1044,13 @@ static void draw(uint32_t full)
         drawn_info = sig;
     }
     /* the help line */
-    sig = page | wpass << 4 | song << 5 | (page == PG_WRITE ? woct << 8 | wacc << 12 | wsld << 13 : 0) | 0x80000000u;
+    sig = page | wpass << 4 | song << 5 | 0x80000000u;
     if (sig != drawn_help) {
-        if (page == PG_WRITE && !wpass) {
-            q = put_s(t, "PITCH C4-C5:");
-            q = put_s(q, woct == 0 ? " DN" : woct == 2 ? " UP" : "");
-            q = put_s(q, wacc ? " ACC" : "");
-            put_s(q, wsld ? " SLD" : "");
-        } else
-            put_s(t, page == PG_WRITE ? "TIME C4 NOTE D4 TIE E4 REST"
-                     : page == PG_SONGW ? "C4-G4 PAT  ENV INS  LFO DEL"
-                     : page == PG_SEQ ? (song ? "SEL PATTERN  REC SONG" : "SEL SONG  GLO CLOCK")
-                     : "SEQ PAGE  REC WRITE");
         H->fill(0, 216, 240, 22, C_BLACK);
-        H->text(4, 216, 232, 0, t, C_DIM, 1);
+        H->text(4, 216, 232, 0, help_line(page, wpass, song), C_DIM, 1);
         drawn_help = sig;
     }
-    lights(running);
+    btn_leds(running);
     hb_key0(H, 53 + 12 * oct);
     /* the record, when nothing sounds */
     if (dirty && !running && !pl && !wr && H->ms() - t_save > 2000u)
@@ -1050,14 +1163,16 @@ static int init(const hb_host_t *h)
     oct = 0;
     for (k = 0; k < 27u; k++)
         key_held[k] = 0;
-    for (k = 0; k < SEQ_STEPS; k++)
-        key_led[k] = 0xFFu;
+    mode_want = seq.mode;
+    leds_unknown();
     drawn_ok = 0;
     hb_play_entry(H, play_entry);
     H->log("acid1: TB-303-style bass and sequencer (ATEK303 voice, Open303)");
 #ifdef HB_SIM
     H->log_u32("acid1 rec: loaded (3 ACD3, 2 ACD2, 1 ACD1 knobs, 0 factory) ", rec_from);
     H->log_u32("acid1 header width (of 114) ", (uint32_t)H->text_w(0, "INT 200 S4 REC"));
+    for (k = 0; k < 8u; k++)                    /* the help lines' widths (of 232) */
+        H->log_u32("acid1 help width (of 232) ", (uint32_t)H->text_w(0, help_line(k >> 1 & 3u, k & 1u, k & 1u)));
     sim_report();
 #endif
     return 0;
@@ -1065,7 +1180,11 @@ static int init(const hb_host_t *h)
 static void release(void)                       /* switched away: what was not saved yet is (the sound is cut) */
 {
     post(EV_ALLOFF, 0, 0);
-    key_leds_off();
+    leds_off();
+#ifdef HB_SIM
+    H->log_u32("acid1 steps so far ", sim_n);  /* the step lines' count and hash: a script's sequence in one line */
+    H->log_u32("acid1 steps hash ", sim_hash);
+#endif
     if (dirty)
         save_record();
 }

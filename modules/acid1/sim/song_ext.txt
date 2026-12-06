@@ -100,14 +100,15 @@
 2550 bd 3
 2600 enc 1 1
 2650 bd 13
-2700 kd 12
-2720 ku 12
-2750 kd 11
-2770 ku 11
-2800 kd 12
-2820 ku 12
-2850 kd 11
-2870 ku 11
+# (round 4: song write's patterns are the first 8 lower-row keys: pattern 6 = D4 (9), pattern 5 = C4 (7))
+2700 kd 9
+2720 ku 9
+2750 kd 7
+2770 ku 7
+2800 kd 9
+2820 ku 9
+2850 kd 7
+2870 ku 7
 3000 bd 13
 3050 cc 74 100
 3060 cc 71 30

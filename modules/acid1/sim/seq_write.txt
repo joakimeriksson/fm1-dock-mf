@@ -20,15 +20,16 @@
 1100 kd 7
 1130 ku 7
 1200 shot
+# (round 4: the time pass is on the upper row: F#3 (1) NOTE, G#3 (3) TIE, A#3 (5) REST)
 1300 bd 11
-1350 kd 7
-1370 ku 7
-1400 kd 7
-1420 ku 7
-1450 kd 7
-1470 ku 7
-1500 kd 11
-1520 ku 11
+1350 kd 1
+1370 ku 1
+1400 kd 1
+1420 ku 1
+1450 kd 1
+1470 ku 1
+1500 kd 5
+1520 ku 5
 1600 shot
 1700 bd 13
 1800 bd 11

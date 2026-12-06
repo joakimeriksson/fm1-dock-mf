@@ -1,3 +1,5 @@
+# SUPERSEDED in round 4 by sim/leds_all.txt (kept: it still runs, and its LEDs are in the harness's sim-leds.txt;
+# the module's own "acid1 leds" log below is gone, and since round 4 the steps are on the lower-row keys).
 # ACID1, round 3: the note keys' LEDs as step LEDs, from a fresh init (the factory content). The module logs every
 # change under HB_SIM ("acid1 leds ms=T lit=STEP map=...": key F3 first, 1 lit, 2 glow, 0 off; sim.err).
 #   0.5 s   PLAY: pattern 1 (15 notes, a rest at step 10), INT 125, 2 bars; stop at 4.34 s
