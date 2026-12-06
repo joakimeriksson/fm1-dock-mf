@@ -1,0 +1,135 @@
+# ACID1, round 4, piece (spec [[pieces]] "sim/piece4.txt", missing in round 3): the test song under MIDI clock.
+# Written through the panel from a fresh init, as sim/song_int.txt: pattern 5, length 12, all NOTE C3 (UP);
+# pattern 6, length 16, all NOTE G1 (DOWN); song 2 = 6-5-6-5 (song write, keys D4 C4 D4 C4 = patterns 6 5 6 5).
+# The SEQ page's GLO: EXT, SONG mode. Clock 100 BPM, Start (FA) at 3.5 s; 140 BPM from 9.5 s; Stop (FC) at 12 s;
+# Continue (FB) at 13 s: the chain goes on from the entry and step where it stopped ("acid1 step ... p=PATTERN.STEP"
+# in sim.err); Stop at 17 s; Start (FA) at 17.5 s: back to entry 1 (p=6.1); Stop at 21 s, then a 3.5 s tail.
+# Listen for: the low G1 line (16 steps) and the high C3 line (12 steps) alternating with no gap at either tempo, the
+# tempo change at 9.5 s, silence in each stop, the line resuming mid-pattern at 13 s and from its top at 17.5 s.
+#   python3 modules/acid1/sim/onsets.py build/hbsim/sim.wav --bpm 100 --start-ms 3500 --bpm2 140 --at-ms 9500 \
+#       --tol 256
+# hbsim.py modules/acid1 modules/acid1/sim/piece4.txt --out build/hbsim
+0 phase setup
+200 bd 13
+250 enc 1 4
+300 enc 6 -4
+400 bd 1
+410 kd 7
+430 ku 7
+460 bd 1
+470 kd 7
+490 ku 7
+520 bd 1
+530 kd 7
+550 ku 7
+580 bd 1
+590 kd 7
+610 ku 7
+640 bd 1
+650 kd 7
+670 ku 7
+700 bd 1
+710 kd 7
+730 ku 7
+760 bd 1
+770 kd 7
+790 ku 7
+820 bd 1
+830 kd 7
+850 ku 7
+880 bd 1
+890 kd 7
+910 ku 7
+940 bd 1
+950 kd 7
+970 ku 7
+1000 bd 1
+1010 kd 7
+1030 ku 7
+1060 bd 1
+1070 kd 7
+1090 ku 7
+1200 enc 1 1
+1300 bd 0
+1310 kd 14
+1330 ku 14
+1360 bd 0
+1370 kd 14
+1390 ku 14
+1420 bd 0
+1430 kd 14
+1450 ku 14
+1480 bd 0
+1490 kd 14
+1510 ku 14
+1540 bd 0
+1550 kd 14
+1570 ku 14
+1600 bd 0
+1610 kd 14
+1630 ku 14
+1660 bd 0
+1670 kd 14
+1690 ku 14
+1720 bd 0
+1730 kd 14
+1750 ku 14
+1780 bd 0
+1790 kd 14
+1810 ku 14
+1840 bd 0
+1850 kd 14
+1870 ku 14
+1900 bd 0
+1910 kd 14
+1930 ku 14
+1960 bd 0
+1970 kd 14
+1990 ku 14
+2020 bd 0
+2030 kd 14
+2050 ku 14
+2080 bd 0
+2090 kd 14
+2110 ku 14
+2140 bd 0
+2150 kd 14
+2170 ku 14
+2200 bd 0
+2210 kd 14
+2230 ku 14
+2400 bd 13
+2500 bd 11
+2550 bd 3
+2600 enc 1 1
+2650 bd 13
+2700 kd 9
+2720 ku 9
+2750 kd 7
+2770 ku 7
+2800 kd 9
+2820 ku 9
+2850 kd 7
+2870 ku 7
+3000 bd 13
+3050 cc 74 100
+3060 cc 71 30
+3100 bd 7
+3200 clk 100
+3500 phase ext100
+3500 rt 250
+9500 clk 140
+9500 phase ext140
+12000 rt 252
+12000 phase stop1
+12500 shot
+13000 rt 251
+13000 phase cont
+17000 rt 252
+17000 phase stop2
+17500 rt 250
+17500 phase start2
+21000 rt 252
+21000 phase stop3
+24500 phase stop3_q
+25000 end

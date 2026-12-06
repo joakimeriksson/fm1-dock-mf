@@ -1,0 +1,34 @@
+# ACID1, round 2, piece 2 (spec [[pieces]]): the demo pattern under MIDI clock (the sequencer page's GLO: EXT), at
+# 100 then 140 BPM; Stop, Continue (from where it stopped), Stop, Start (from step 1); then the clock stops and the
+# sequencer with it, 1 s later. The *_q phases are 3.5-4 s after each stop: they must be quiet.
+# hbsim.py modules/acid1 modules/acid1/sim/seq_ext.txt --out build/hbsim/seq_ext
+0 phase lead
+300 bd 11
+400 bd 7
+500 bd 11
+600 clk 100
+600 phase ext_clock_not_started
+1000 rt 250
+1000 phase ext100
+# (round 3: the header reads "EXT PLAY", no BPM; in sim.err the header's text is logged on each change)
+2000 shot
+9000 clk 140
+9000 phase ext140
+13000 rt 252
+13000 phase stop1
+16500 phase stop1_q
+17000 phase stop1_gap
+17500 rt 251
+17500 phase cont
+20500 rt 252
+20500 phase stop2
+24000 phase stop2_q
+24500 rt 250
+24500 phase start2
+27500 clk 0
+27500 phase clock_gone
+31500 phase clock_gone_q
+32000 rt 251
+32000 phase cont_no_clock
+36000 phase cont_no_clock_q
+36500 end

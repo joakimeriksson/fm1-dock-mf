@@ -1,0 +1,70 @@
+# ACID1's [[targets]], part 1: the filter-envelope decay and the slide. Needs the probe build: add -DAC_PROBE to
+# module.cfg's cflags (never in a commit), then
+#   hbsim.py modules/acid1 modules/acid1/sim/targets1.txt --out build/hbsim/targets1
+# CC 119 picks what the output carries instead of the sound (dsp/acid_voice.c, AC_PROBE). A decaying value's phase
+# peak is its value at the phase's start: tau = (t_b - t_a) / ln(peak_a / peak_b), t from each phase's start_ms.
+0 phase lead
+# --- filter-envelope decay (probe 1): normal at knob 0 / 127, accented at knob 0 / 127
+500 cc 119 1
+500 cc 72 0
+1000 phase dn0_on
+1000 on 45 90
+1050 phase dn0_a
+1550 phase dn0_b
+2000 off 45
+2000 phase gap1
+2500 cc 72 127
+3000 phase dn127_on
+3000 on 45 90
+3050 phase dn127_a
+4550 phase dn127_b
+5000 off 45
+5000 phase gap2
+5500 cc 72 0
+6000 phase da0_on
+6000 on 45 127
+6050 phase da0_a
+6550 phase da0_b
+7000 off 45
+7000 phase gap3
+9000 cc 72 127
+9500 phase da127_on
+9500 on 45 127
+9550 phase da127_a
+10050 phase da127_b
+10500 off 45
+10500 phase gap4
+# --- slide (probe 2: |ln f - ln target|), A1 then A2 legato, CC 5 at 0, 64, 127
+12500 cc 72 51
+12500 cc 119 2
+12500 cc 5 0
+13000 phase s0_first
+13000 on 33 90
+13500 on 45 90
+13500 phase s0_at
+13510 phase s0_a
+13610 phase s0_b
+13900 off 33
+14000 off 45
+14000 phase gap5
+14500 cc 5 64
+15000 phase s64_first
+15000 on 33 90
+15500 on 45 90
+15500 phase s64_at
+15510 phase s64_a
+15610 phase s64_b
+15900 off 33
+16000 off 45
+16000 phase gap6
+16500 cc 5 127
+17000 phase s127_first
+17000 on 33 90
+17500 on 45 90
+17500 phase s127_at
+17510 phase s127_a
+17610 phase s127_b
+17900 off 33
+18000 off 45
+18000 phase gap7
+19000 end

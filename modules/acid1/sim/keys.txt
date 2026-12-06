@@ -1,0 +1,46 @@
+# ACID1, round 3: a panel key (velocity 0 from the host) against MIDI notes of the same pitch (A2, 45), with DECAY
+# (CC 72) at 0 and at 127. Each note is held 1 s; its phases (sim.json peaks): _a the attack (0-0.1 s), _m the middle
+# of the hold (0.1-0.6 s), _e its end (0.6-1.0 s), _t the release and its tail (1.0-3.0 s). A key must be >= 3 dB under
+# the accented note and decay as velocity 90 does. Key 4 with OCT- once plays 53 - 12 + 4 = 45.
+# hbsim.py modules/acid1 modules/acid1/sim/keys.txt --out build/hbsim/keys
+0 phase lead
+200 bd 0
+300 cc 72 0
+1000 phase acc_d0_a
+1000 on 45 127
+1100 phase acc_d0_m
+1600 phase acc_d0_e
+2000 off 45
+2000 phase acc_d0_t
+4000 phase v90_d0_a
+4000 on 45 90
+4100 phase v90_d0_m
+4600 phase v90_d0_e
+5000 off 45
+5000 phase v90_d0_t
+7000 phase key_d0_a
+7000 kd 4
+7100 phase key_d0_m
+7600 phase key_d0_e
+8000 ku 4
+8000 phase key_d0_t
+9500 cc 72 127
+10000 phase acc_d127_a
+10000 on 45 127
+10100 phase acc_d127_m
+10600 phase acc_d127_e
+11000 off 45
+11000 phase acc_d127_t
+13000 phase v90_d127_a
+13000 on 45 90
+13100 phase v90_d127_m
+13600 phase v90_d127_e
+14000 off 45
+14000 phase v90_d127_t
+16000 phase key_d127_a
+16000 kd 4
+16100 phase key_d127_m
+16600 phase key_d127_e
+17000 ku 4
+17000 phase key_d127_t
+19000 end

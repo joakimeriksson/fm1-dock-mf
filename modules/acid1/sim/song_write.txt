@@ -1,0 +1,64 @@
+# ACID1, round 3: the song-write page (shots: OUT-<ms>.ppm), from a fresh init. SEQ page, SEL: SONG, ALGORITHM:
+# song 3, REC: song write.
+# Round 4: the first 8 lower-row keys (F3 G3 A3 B3 C4 D4 E4 F4: 0 2 4 6 7 9 11 12) are patterns 1..8: F3 1, G3 2,
+# A3 3, B3 4 (round 3 used C4..G4, 7..14; the same entries are written).
+#   keys G3 F3 A3 (patterns 2 1 3)            -> 2-1-3, the cursor on +
+#   SELECT -2 (entry 2), ENV (insert a copy)  -> 2-1-1-3
+#   SELECT +2 (entry 4), key B3 (pattern 4)   -> 2-1-1-4, the cursor on +
+#   key A3 (pattern 3, appended)              -> 2-1-1-4-3
+#   SELECT -1 (entry 5), LFO (delete)         -> 2-1-1-4
+#   ALGORITHM +1 (song 4), key F3, EDIT + LFO (clear) -> song 4 empty; ALGORITHM -1 (song 3)
+# REC: the SEQ page; PLAY: song 3 plays 2-1-1-4 and loops ("acid1 step ... p=PATTERN.STEP" in sim.err); stop. Then
+# song 4 (empty): PLAY starts nothing (no step lines, silence).
+# hbsim.py modules/acid1 modules/acid1/sim/song_write.txt --out build/hbsim/song_write
+0 phase write
+200 bd 11
+300 bd 3
+400 enc 1 2
+500 bd 13
+600 shot
+700 kd 2
+720 ku 2
+800 kd 0
+820 ku 0
+900 kd 4
+920 ku 4
+1000 shot
+1100 enc 0 -2
+1200 bd 4
+1300 shot
+1400 enc 0 2
+1500 kd 6
+1520 ku 6
+1600 shot
+1700 kd 4
+1720 ku 4
+1800 shot
+1900 enc 0 -1
+2000 bd 5
+2100 shot
+2200 enc 1 1
+2300 kd 0
+2320 ku 0
+2400 shot
+2500 bd 6
+2550 bd 5
+2600 bu 6
+2700 shot
+2800 enc 1 -1
+2900 shot
+3000 bd 13
+3100 shot
+3500 phase play
+3500 bd 12
+4000 shot
+12500 bd 12
+12500 phase stopped
+16000 phase stopped_q
+16500 enc 1 1
+16600 phase empty_song
+16600 bd 12
+17000 shot
+18600 bd 12
+18600 phase empty_stopped
+19000 end

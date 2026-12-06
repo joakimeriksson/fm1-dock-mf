@@ -1,0 +1,33 @@
+# ACID1, round 3, piece (spec [[pieces]] 1): the demo song (song 1: 1-1-2-2-3-3-4-1) from a fresh init at 125 BPM INT,
+# one full pass (8 x 16 steps, 15.36 s) and one more bar back at entry 1, CUTOFF (CC 74) swept 20 -> 110; then stop and
+# a 5 s tail. Listen for: four different lines in turn (the driving line, the slides and ties, the octave jumps with
+# their accents, the sparse line), chained with no gap and no extra step; nothing sounding after the stop.
+# hbsim.py modules/acid1 modules/acid1/sim/piece3.txt --out build/hbsim/piece3
+0 phase lead
+300 bd 11
+400 bd 3
+500 cc 74 20
+1000 phase demo_song
+1000 bd 12
+1900 cc 74 25
+2800 cc 74 30
+3700 cc 74 35
+4600 cc 74 40
+5500 cc 74 45
+6400 cc 74 50
+7300 cc 74 55
+8200 cc 74 60
+9100 cc 74 65
+10000 cc 74 70
+10900 cc 74 75
+11800 cc 74 80
+12700 cc 74 85
+13600 cc 74 90
+14500 cc 74 95
+15400 cc 74 100
+16300 cc 74 105
+17200 cc 74 110
+18280 bd 12
+18280 phase stop
+21780 phase stop_q
+23280 end
