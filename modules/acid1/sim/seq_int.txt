@@ -1,0 +1,60 @@
+# ACID1, round 2, piece 1 (spec [[pieces]]): the demo pattern (pattern 1, from a fresh init) played by the sequencer,
+# INT at 125 BPM (a step every 120.0 ms), for 8 bars (15.36 s) with CC 74 swept from 20 to 110; PLAY stops it.
+# Then the transpose: the sequencer again, a note while it plays transposes it (C2 none, C3 an octave up), a note off
+# leaves it, and the stop leaves nothing sounding (the *_q phases: 3.5-4 s after each stop).
+# hbsim.py modules/acid1 modules/acid1/sim/seq_int.txt --out build/hbsim/seq_int
+0 phase lead
+500 cc 74 20
+1000 phase play
+1000 bd 12
+1000 cc 74 20
+1480 cc 74 23
+1960 cc 74 26
+2440 cc 74 28
+2920 cc 74 31
+3400 cc 74 34
+3880 cc 74 37
+4360 cc 74 40
+4840 cc 74 43
+5320 cc 74 45
+5800 cc 74 48
+6280 cc 74 51
+6760 cc 74 54
+7240 cc 74 57
+7720 cc 74 59
+8200 cc 74 62
+8680 cc 74 65
+9160 cc 74 68
+9640 cc 74 71
+10120 cc 74 73
+10600 cc 74 76
+11080 cc 74 79
+11560 cc 74 82
+12040 cc 74 85
+12520 cc 74 88
+13000 cc 74 90
+13480 cc 74 93
+13960 cc 74 96
+14440 cc 74 99
+14920 cc 74 102
+15400 cc 74 104
+15880 cc 74 107
+16340 cc 74 110
+16340 bd 12
+16340 phase stopped
+19840 phase stopped_q
+20340 phase gap
+20500 cc 74 64
+21000 phase tr_none
+21000 bd 12
+22920 phase tr_up
+22920 on 48 100
+23100 off 48
+24840 phase tr_kept
+26760 phase tr_back
+26760 on 36 100
+26900 off 36
+28680 bd 12
+28680 phase tr_stopped
+32180 phase tr_stopped_q
+32680 end

@@ -1,0 +1,90 @@
+# ACID1, round 3: what a power cycle keeps. The harness only (HB_SIM builds; never a .dock): CC 117 is release() then
+# init(), CC 115 the same after saving the state as round 2's "ACD2" record, CC 116 after saving a record with a bad
+# song entry (pattern 9). Each logs the pack's hashes before ("acid1 power cycle" then "acid1 rec:" lines) and init()
+# logs what it loaded and the same hashes after (sim.err).
+#   0.2 s   patterns 5-8 get a note each (pattern write: the cursor stays across patterns, so at steps 1, 2, 3 and 4);
+#           knobs moved; INT tempo 130
+#   1.6 s   SONG mode; songs: 2 = 8-7, 3 = 16 entries (1..8 twice), 4 = 4; song 2 picked
+#   5 s     CC 117: expect "loaded 3" and the same three hashes after as before
+#   5.5 s   PLAY: song 2 plays patterns 8 then 7 at 130 BPM (the step log: p=8.4, then p=7.3 15 steps of 5090
+#           frames later); stop at 9.5 s
+#   10 s    CC 115: expect "loaded 2", the knobs + patterns hash unchanged, song 1 the demo (length 8)
+#   10.5 s  CC 116: expect "loaded 0" (the record refused: the factory content)
+# hbsim.py modules/acid1 modules/acid1/sim/power.txt --out build/hbsim/power
+0 phase edit
+100 cc 74 100
+120 cc 71 40
+200 bd 13
+250 enc 1 4
+300 kd 7
+320 ku 7
+350 enc 1 1
+400 kd 9
+420 ku 9
+450 enc 1 1
+500 kd 11
+520 ku 11
+550 enc 1 1
+600 bd 1
+620 kd 12
+640 ku 12
+700 bd 13
+800 bd 11
+850 enc 0 5
+900 bd 3
+1000 bd 13
+1100 enc 1 1
+# (round 4: song write's patterns 1..8 are the first 8 lower-row keys 0 2 4 6 7 9 11 12; round 3 used 7..14)
+1200 kd 12
+1220 ku 12
+1300 kd 11
+1320 ku 11
+1400 enc 1 1
+1600 kd 0
+1620 ku 0
+1650 kd 2
+1670 ku 2
+1700 kd 4
+1720 ku 4
+1750 kd 6
+1770 ku 6
+1800 kd 7
+1820 ku 7
+1850 kd 9
+1870 ku 9
+1900 kd 11
+1920 ku 11
+1950 kd 12
+1970 ku 12
+2000 kd 0
+2020 ku 0
+2050 kd 2
+2070 ku 2
+2100 kd 4
+2120 ku 4
+2150 kd 6
+2170 ku 6
+2200 kd 7
+2220 ku 7
+2250 kd 9
+2270 ku 9
+2300 kd 11
+2320 ku 11
+2350 kd 12
+2370 ku 12
+2400 enc 1 1
+2500 kd 6
+2520 ku 6
+2600 bd 13
+2700 enc 1 -2
+2800 shot
+5000 phase cycle
+5000 cc 117 0
+5100 shot
+5500 phase play
+5500 bd 12
+9500 bd 12
+9500 phase stopped
+10000 cc 115 0
+10500 cc 116 0
+11000 end

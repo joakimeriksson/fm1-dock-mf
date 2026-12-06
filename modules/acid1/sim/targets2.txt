@@ -1,0 +1,72 @@
+# ACID1's [[targets]], part 2: legato without a new attack, the tuning range, accent (brighter, louder) and
+# resonance at max after note off. Needs the probe build: add -DAC_PROBE to module.cfg's cflags (never in a commit),
+# then   hbsim.py modules/acid1 modules/acid1/sim/targets2.txt --out build/hbsim/targets2
+# CC 119 picks what the output carries instead of the sound (dsp/acid_voice.c, AC_PROBE); 0 is the sound.
+0 phase lead
+# --- legato: no new attack (probe 3: the amp envelope); a retrigger would put it back at 1
+500 cc 119 3
+1000 phase l_first
+1000 on 33 90
+1400 phase l_pre
+1500 on 45 90
+1500 phase l_post
+1600 phase l_late
+2000 off 33
+2000 off 45
+2000 phase gap8
+# --- tuning (probe 5: the oscillator's target, Hz / 500), note 57, extras off
+2500 cc 119 5
+2500 cc 77 0
+2500 cc 3 0
+3000 phase tune0
+3000 on 57 90
+3500 off 57
+3500 phase gap9
+4000 cc 3 64
+4500 phase tune64
+4500 on 57 90
+5000 off 57
+5000 phase gap10
+5500 cc 3 127
+6000 phase tune127
+6000 on 57 90
+6500 off 57
+6500 phase gap11
+# --- accent brighter (probe 4: the cutoff, Hz / 10000), default panel
+7000 cc 3 64
+7000 cc 77 64
+7000 cc 119 4
+7500 phase cut_n90
+7500 on 45 90
+8500 off 45
+8500 phase gap12
+10500 phase cut_a127
+10500 on 45 127
+11500 off 45
+11500 phase gap13
+# --- accent louder (the sound), default panel
+13000 cc 119 0
+13500 phase lvl_n90
+13500 on 45 90
+14500 off 45
+14500 phase gap14
+16500 phase lvl_a127
+16500 on 45 127
+17500 off 45
+17500 phase gap15
+# --- resonance at max, env mod max, A1 held 2 s, then let go: nothing may hold
+19000 cc 71 127
+19000 cc 75 127
+19500 phase r_hold
+19500 on 33 90
+21500 off 33
+21500 phase r_rel0
+21600 phase r_rel1
+22500 phase r_rel35
+25000 phase r_acc_hold
+25000 on 33 127
+27000 off 33
+27000 phase r_acc_rel0
+27100 phase r_acc_rel1
+28000 phase r_acc_rel35
+31000 end

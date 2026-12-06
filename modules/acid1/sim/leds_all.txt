@@ -1,0 +1,164 @@
+# ACID1, round 4: every page and mode, for the LED log (the harness's sim-leds.txt: "MS NAME STATE", 0 dark,
+# 1 lit, 2 glow; K0 = F3 .. K26 = G5, the step keys K0 K2 K4 K6 K7 K9 K11 K12 K14 K16 K18 K19 K21 K23 K24 K26).
+# From a fresh init (the factory content: pattern 1 has 15 notes and a rest at step 10, pattern 2 ties and a rest at
+# step 8). Each phase is one state of the PR's table; read the log between its times.
+#   0      play_stopped     the play page, stopped: OCT- / OCT+ / FX / EDIT pressed and let go
+#   1000   play_pattern     PLAY on the play page: pattern 1, 2 bars (the step keys); stop
+#   5000   seq_pat_stop     the SEQ page, PATTERN, INT, stopped: ALGORITHM +1, key A3 (pattern 3), key F3 (pattern 1)
+#   5800   seq_pat_play     PLAY on the SEQ page: the choice stays on the keys; key G3 (pattern 2 next), ALGORITHM -1
+#   8000   seq_ext          GLO: EXT; MIDI clock 125, FA, FC; GLO: INT
+#   10000  seq_song_stop    SEL: SONG; ALGORITHM +1 (song 2), key F3 (song 1)
+#   10600  seq_song_play    PLAY: song 1 on the SEQ page
+#   11500  sel_playing      SEL while playing: PATTERN, the sequencer stops in the same event (no step line after
+#                           11.5 s until 12.3 s); SEL: SONG again
+#   12200  play_song        the play page, PLAY: the demo song 4 bars (pattern 1 twice, pattern 2: ties glow); stop
+#   20200  song_write       SEQ page, ALGORITHM: song 3; REC: song write. Keys G3 A3 (patterns 2 3), SELECT -1,
+#                           EDIT held (songs on the keys) + G3 (song 2), ALGORITHM +1 (song 3), ENV, LFO; FA and FB
+#                           (ignored: no step line); REC: back to the SEQ page
+#   21700  write_pitch      the play page, REC: pattern write, pitch pass. EDIT held + C4 (pattern 5); SELECT +3
+#                           (step 4); F#3 (DOWN), C#5 (ACCENT), D#5 (SLIDE) lit; D4 writes (they clear, the cursor on);
+#                           OCT- and ENV (the same toggles from buttons), again (off); SELECT -1 (the step's pitch lit)
+#   23500  write_time       SEQ: the time pass; G4 (cursor to step 9), G#3 TIE, A#3 REST, F#3 NOTE; a shot; EDIT held
+#                           + G3 (pattern 2)
+#   25000  back_play        REC: the play page, stopped; then end (release(): all off)
+# hbsim.py modules/acid1 modules/acid1/sim/leds_all.txt --out build/hbsim
+0 phase play_stopped
+300 bd 0
+350 bu 0
+400 bd 1
+450 bu 1
+500 bd 1
+550 bu 1
+600 bd 0
+650 bu 0
+700 bd 2
+750 bu 2
+800 bd 2
+850 bu 2
+900 bd 6
+950 bu 6
+1000 phase play_pattern
+1000 bd 12
+1050 bu 12
+4840 bd 12
+4890 bu 12
+5000 phase seq_pat_stop
+5000 bd 11
+5050 bu 11
+5200 enc 1 1
+5400 kd 4
+5450 ku 4
+5600 kd 0
+5650 ku 0
+5800 phase seq_pat_play
+5800 bd 12
+5850 bu 12
+6500 kd 2
+6550 ku 2
+7000 enc 1 -1
+7700 bd 12
+7750 bu 12
+8000 phase seq_ext
+8000 bd 7
+8050 bu 7
+8100 clk 125
+8200 rt 250
+9500 rt 252
+9700 clk 0
+9800 bd 7
+9850 bu 7
+10000 phase seq_song_stop
+10000 bd 3
+10050 bu 3
+10200 enc 1 1
+10400 kd 0
+10450 ku 0
+10600 phase seq_song_play
+10600 bd 12
+10650 bu 12
+11500 phase sel_playing
+11500 bd 3
+11550 bu 3
+12000 bd 3
+12050 bu 3
+12200 phase play_song
+12200 bd 11
+12250 bu 11
+12300 bd 12
+12350 bu 12
+19980 bd 12
+20030 bu 12
+20200 phase song_write
+20200 bd 11
+20250 bu 11
+20300 enc 1 2
+20400 bd 13
+20450 bu 13
+20500 kd 2
+20550 ku 2
+20600 kd 4
+20650 ku 4
+20700 enc 0 -1
+20800 bd 6
+20850 kd 2
+20900 ku 2
+20950 bu 6
+21000 enc 1 1
+21100 bd 4
+21150 bu 4
+21200 bd 5
+21250 bu 5
+21300 rt 250
+21400 rt 251
+21500 shot
+21600 bd 13
+21650 bu 13
+21700 phase write_pitch
+21700 bd 11
+21750 bu 11
+21800 bd 13
+21850 bu 13
+21900 bd 6
+21950 kd 7
+22000 ku 7
+22050 bu 6
+22100 enc 0 3
+22200 kd 1
+22250 ku 1
+22300 kd 20
+22350 ku 20
+22400 kd 22
+22450 ku 22
+22500 shot
+22600 kd 9
+22700 ku 9
+22800 bd 0
+22850 bu 0
+22900 bd 4
+22950 bu 4
+23000 bd 0
+23050 bu 0
+23100 bd 4
+23150 bu 4
+23200 enc 0 -1
+23500 phase write_time
+23500 bd 11
+23550 bu 11
+23700 kd 14
+23750 ku 14
+23800 shot
+23900 kd 3
+23950 ku 3
+24100 kd 5
+24150 ku 5
+24300 kd 1
+24350 ku 1
+24400 shot
+24500 bd 6
+24550 kd 2
+24600 ku 2
+24650 bu 6
+25000 phase back_play
+25000 bd 13
+25050 bu 13
+25500 end
