@@ -162,6 +162,42 @@ class Stacked(Base):
         self.build()                                                   # done: nothing more
         self.assertEqual(self.roles(), ["triage", "planner", "builder"])
 
+    def test_a_stacked_round_works_with_mains_rules_and_tools(self):
+        self.round1()
+        head1 = self.w.head(F, "agent/tiny")
+        self.w.push_as_someone(F, "main", "docs/panel.md", "light the buttons\n")    # merged since round 1
+        seen = {}
+
+        def look(role, result):
+            def fn(box, prompt):
+                seen[role] = ((box / "docs/panel.md").is_file(), (box / "modules/tiny/tiny.c").is_file())
+                return result(box, prompt) if callable(result) else (result, "ok")
+            return fn
+        self.w.agents["triage"] = look("triage", {"result": draft(SPEC2), "total_cost_usd": 0.3})
+        self.w.advance(minutes=10)
+        self.w.comment(F, 7, MAINTAINER, "Light the buttons.")
+        self.w.label(7, "next-round", MAINTAINER)
+        factory.do_triage(7, args())
+        self.approve()
+        self.w.agents.update(planner=look("planner", {"result": "# Plan: TINY r2\n", "total_cost_usd": 0.2}),
+                             builder=look("builder", builder_writes(GOOD2)))
+        self.build()
+        self.assertEqual(seen, {r: (True, True) for r in ("triage", "planner", "builder")})
+        head2 = self.w.head(F, "agent/tiny")
+        self.assertEqual(self.w.show(F, head2, "docs/panel.md"), "light the buttons\n")    # main merged in
+        self.assertIn(head1, fakes.run("git", "-C", self.w.bare[F], "rev-list", head2).split())   # no force
+
+    def test_a_branch_main_does_not_merge_into_stops_before_any_agent(self):
+        self.round1()
+        self.w.push_as_someone(F, "main", "modules/tiny/tiny.c", "/* main's own tiny */\n")
+        self.ask()
+        self.approve()
+        before = self.w.head(F, "agent/tiny")
+        self.build()
+        self.assertEqual(self.roles(), ["triage"])                     # no planner, no builder
+        self.assertEqual(self.w.head(F, "agent/tiny"), before)
+        self.assertIn("does not merge cleanly", self.comments()[-1])
+
     def test_round_2_is_not_built_before_it_is_approved(self):
         self.round1()
         self.ask()
