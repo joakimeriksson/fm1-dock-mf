@@ -83,6 +83,10 @@ them.
 - **The chip's rules:** `$FM1_DOCK/docs/RULES.md`. No `double`; no 64-bit division; `float` only with
   `-mcpu=r3 -mfprev1 -ffp-contract=off` in the module's `cflags`; hardware registers never; per-frame work only where
   it has to be per frame.
+- **The panel:** a module that takes the panel (`HB_F_PANEL`) follows `docs/panel.md`: every button that does
+  something on the page glows, a state that is on is lit, the keys' LEDs show what plays (16 steps on the lower,
+  "white", row: F3 G3 A3 B3 C4 D4 E4 F4 G4 A4 B4 C5 D5 E5 F5 G5), LEDs only from the main loop, all off at `release()`.
+  The player cannot read the buttons' printed names: the LEDs are how they learn what to press.
 - **The pattern to copy:** `$FM1_DOCK/modules/eminent`: the engine (plain C, no host calls) apart from the wrapper
   (`hb_module_t`, the panel, the screen). `$FM1_DOCK/modules/sine` is the smallest module that works.
 - **`module.cfg`:** `name`, `version`, `cflags`, `sources`, `includes` (relative to the module's directory: use these,
