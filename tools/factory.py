@@ -99,6 +99,11 @@ STATUS_MARK = "<!-- factory:status -->"
 SPEC_MARK = "<!-- factory:spec -->"                       # round 1's spec comment
 SPEC_RE = re.compile(r"<!-- factory:spec(?: round=(\d+))? -->")   # any round's: round 1 has no number
 ROUND_MARK = "<!-- factory:spec round={} -->"
+QUESTIONS_MARK = "<!-- factory:questions {} round={} -->"   # the job asking (triage-8, build-8-r2, fix-...), its round
+CLARIFY_USD, CLARIFY_ROUNDS = 6.0, 4                    # a clarification session's defaults (the allowlist may set)
+MAX_QUESTIONS = 3                                       # a round asks at most this many
+MAX_PAUSES = 2                                          # a build or fix job may stop to ask this often
+MIN_RUN_USD = 0.5                                       # a triage run with less left than this does not start
 PLAN_MARK = "<!-- factory:plan spec={} -->"
 REVIEW_MARK = "<!-- factory:review sha={} -->"
 BUILT_MARK = "<!-- factory:built pr={} -->"
@@ -123,6 +128,7 @@ LABELS = {                                              # all in the factory: re
     "agent-building": ("fbca04", "the builder agent has a pull request open for it"),
     "fix-1": ("f9d0c4", "the fixer agent ran once"),
     "fix-2": ("f9d0c4", "the fixer agent ran twice"),
+    "awaiting-input": ("fbca04", "the factory asked questions here and waits for an answer"),
     "next-round": ("d4c5f9", "an operator asks for another round: triage drafts the next spec from the comments"),
     "needs-human": ("b60205", "the agents stopped: the maintainer decides"),
     "factory-status": ("5319e7", "the factory's status issue: open or closed, and what it is doing"),
@@ -415,6 +421,8 @@ def status_body(st):
             ("Fresh until", stamp(fresh) + " (after that, read this page as stale)" if fresh else "–"),
             ("Agent pull requests open", f"{st.get('open_prs', '–')} of {MAX_OPEN}"),
             ("Spent today", f"${spent_today():.2f} of ${daily_limit():.2f}")]
+    for k, v in sorted((st.get("awaiting") or {}).items()):
+        rows.append(("Waiting for answers", f"{k}: {v}"))
     if st.get("problem"):
         rows.append(("⚠️ Last problem", st["problem"]))
     if st.get("last_run"):
@@ -944,7 +952,8 @@ def policy():
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise Denied(f"{f} does not parse: {e}")
     ops, repos, usd = d.get("operators"), d.get("repos"), d.get("job_budget_usd")
-    lim = {k: d.get(k) for k in ("max_round_usd", "max_run_usd", "daily_usd")}
+    lim = {k: d.get(k) for k in ("max_round_usd", "max_run_usd", "daily_usd", "clarify_usd")}
+    rounds = d.get("clarify_rounds", CLARIFY_ROUNDS)
     if not isinstance(ops, list) or not ops or not all(isinstance(o, str) and LOGIN.match(o) for o in ops):
         raise Denied(f"{f}: operators must be a list of GitHub logins")
     if not isinstance(repos, list) or not all(isinstance(r, str) for r in repos):
@@ -954,7 +963,9 @@ def policy():
     for k, v in lim.items():
         if v is not None and (not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0):
             raise Denied(f"{f}: {k} must be a positive number")
-    return {"operators": set(ops), "repos": set(repos), "job_usd": float(usd),
+    if not isinstance(rounds, int) or isinstance(rounds, bool) or not 1 <= rounds <= 10:
+        raise Denied(f"{f}: clarify_rounds must be a whole number, 1 to 10")
+    return {"clarify_usd": float(lim["clarify_usd"] or CLARIFY_USD), "clarify_rounds": rounds,"operators": set(ops), "repos": set(repos), "job_usd": float(usd),
             "max_round_usd": float(lim["max_round_usd"] or usd),
             "max_run_usd": float(lim["max_run_usd"] or max(BUDGET_USD.values())),
             "daily_usd": float(lim["daily_usd"]) if lim["daily_usd"] else None}
@@ -1054,7 +1065,13 @@ def authorize_issue(n, label, role, budget):
 
 
 def authorize_triage(n):
-    return authorize_issue(n, "module-request", "triage", BUDGET_USD["triage"])[2]
+    """a clarification session: the operator's module-request label (each time it is added: a session), bounded by
+    the allowlist's clarify_usd (all its triage runs together) and clarify_rounds (every run, retries too)"""
+    pol, ev, g = authorize_issue(n, "module-request", "triage", 0)
+    key = f"{FACTORY_REPO}#{n}:triage:{ev['created_at']}"
+    return dict(g, key=key, budget=round(max(0.0, pol["clarify_usd"] - grant_spent(key)), 2),
+                rounds=sum(1 for r in ledger_rows() if r.get("phase") == "start" and r.get("grant") == key),
+                max_rounds=pol["clarify_rounds"], session_usd=pol["clarify_usd"])
 
 
 def authorize_round(n):
@@ -1207,16 +1224,250 @@ def authorized(fn, *a):
     return None
 
 
+# ---- questions: an agent may ask before it goes on (triage before the spec; the planner, the builder and the fixer
+# about a material ambiguity). Comments are only the conversation: the job's state decides what runs. Questions are
+# posted once per round (a mark), answers are read from authorized answerers' comments by the dispatcher itself, and
+# no agent runs while a question is open.
+
+ANSWERERS_RE = re.compile(r"^\s*factory:\s*answerers\b(.*)$", re.M | re.I)
+QID = re.compile(r"^[a-z][a-z0-9_-]{0,23}$")
+ANSWER_LINE = re.compile(r"^\s*(?:[-*]\s*)?[`*]{0,2}([A-Za-z][A-Za-z0-9_-]{0,23})[`*]{0,2}\s*[:=]\s*(\S.*?)\s*$",
+                         re.M)
+DEFAULTS_LINE = re.compile(r"^\s*defaults?\s*\.?\s*$", re.M | re.I)
+
+
+def answerers(pol, cs):
+    """who may answer the factory's questions on a request: the operators, and the logins named by the latest
+    unedited 'factory: answerers @a @b' comment an operator wrote (an edited one counts for nothing: GitHub does not
+    say who edited it). An answerer gives design answers only: approval, budgets and this list stay the operators'"""
+    named = set()
+    for c in sorted(cs, key=lambda c: c["created_at"]):
+        m = ANSWERERS_RE.search(c["body"])
+        if m and c["user"]["login"] in pol["operators"] and c["created_at"] == c["updated_at"]:
+            named = {x for x in re.findall(r"@?([A-Za-z0-9][A-Za-z0-9-]{0,38})", m[1]) if LOGIN.match(x)}
+    return set(pol["operators"]) | named
+
+
+def read_answers(cs, asked_at, qs, who):
+    """{id: {answer, by, at}} for questions qs, from comments by who written after asked_at (the latest line for an
+    id wins; an edit counts at its edit time); a line 'defaults' takes the recommended default for the questions that
+    comment leaves open. The factory's own comments are never answers"""
+    ids = {q["id"]: q for q in qs}
+    got = {}
+    for c in sorted(cs, key=lambda c: (c["created_at"], c["id"])):
+        if c["user"]["login"] not in who or c["created_at"] < asked_at or "<!-- factory:" in c["body"]:
+            continue
+        mine = {m[1].lower(): m[2][:1000] for m in ANSWER_LINE.finditer(c["body"]) if m[1].lower() in ids}
+        if DEFAULTS_LINE.search(c["body"]):
+            mine.update({i: f"(the recommended default) {ids[i].get('default') or ''}".strip() for i in ids
+                         if i not in mine and i not in got})
+        for i, text in mine.items():
+            got[i] = {"answer": text, "by": c["user"]["login"], "at": c["updated_at"]}
+    return got
+
+
+def no_ping(text):
+    """text as posted by the factory: an @login names a person without notifying them"""
+    return re.sub(r"@(?=[A-Za-z0-9])", "@\u2060", text)
+
+
+def structured(text):
+    """an agent's structured result: a JSON object alone or in a ```json block, with status needs_input or
+    spec_ready; None if the text holds none (a plain answer). ValueError if it holds one that is not valid"""
+    raw = (text or "").strip()
+    if raw.startswith("```json"):
+        raw = raw[len("```json"):].lstrip()             # (a spec inside holds ``` fences of its own: decode, not cut)
+    if not raw.startswith("{"):
+        return None
+    try:
+        d = json.JSONDecoder().raw_decode(raw)[0]
+    except json.JSONDecodeError as e:
+        raise ValueError(f"its structured result is not JSON: {e}")
+    if not isinstance(d, dict) or d.get("status") not in ("needs_input", "spec_ready"):
+        raise ValueError("its structured result has no status needs_input or spec_ready")
+    if d["status"] == "needs_input":
+        d["questions"] = check_questions(d.get("questions"))
+    else:
+        if not isinstance(d.get("spec"), str) or "## Draft spec" not in d["spec"]:
+            raise ValueError("spec_ready without a spec (a '## Draft spec' comment)")
+        if [u for u in d.get("unresolved") or [] if u]:
+            raise ValueError(f"spec_ready with blocking questions unresolved: {d['unresolved']}")
+    return d
+
+
+def check_questions(qs):
+    """questions as an agent gives them, checked: 1 to MAX_QUESTIONS, each with a stable id, plain text, its why,
+    choices with their consequence, a recommended default; whether an answer would change the approved spec"""
+    if not isinstance(qs, list) or not 1 <= len(qs) <= MAX_QUESTIONS:
+        raise ValueError(f"needs_input must ask 1 to {MAX_QUESTIONS} questions")
+    out, seen = [], set()
+    for q in qs:
+        if not isinstance(q, dict) or not isinstance(q.get("id"), str) or not QID.match(q["id"]) or q["id"] in seen:
+            raise ValueError(f"a question needs a unique id (a-z, 0-9, _ -, up to 24): {str(q)[:80]}")
+        if not isinstance(q.get("question"), str) or not q["question"].strip():
+            raise ValueError(f"question {q['id']} has no text")
+        ch = q.get("choices") or []
+        if not isinstance(ch, list) or len(ch) > 6 or not all(isinstance(c, dict) and isinstance(c.get("label"), str)
+                                                               for c in ch):
+            raise ValueError(f"question {q['id']}: choices must be up to 6 {{key, label, consequence}}")
+        seen.add(q["id"])
+        out.append({"id": q["id"], "question": q["question"][:500], "why": str(q.get("why") or "")[:500],
+                    "choices": [{"key": str(c.get("key") or chr(65 + i))[:8], "label": c["label"][:200],
+                                 "consequence": str(c.get("consequence") or "")[:300]} for i, c in enumerate(ch)],
+                    "default": str(q.get("default") or "")[:200], "changes_spec": bool(q.get("changes_spec"))})
+    return out
+
+
+def questions_text(qs, k, who, intro):
+    lines = [intro, "", f"Answer in a comment, one line per question, starting with its id: `{qs[0]['id']}: "
+             f"{(qs[0]['choices'] or [{'key': 'A'}])[0]['key']}`, or the id and your own words. A line `defaults` "
+             "takes the recommended answer for every question you leave out. Answers count from: "
+             f"{', '.join(sorted(who))}.", ""]
+    for q in qs:
+        lines.append(f"**`{q['id']}`**: {q['question']}")
+        if q["why"]:
+            lines.append(f"  *Why it matters:* {q['why']}")
+        lines += [f"  - **{c['key']}**: {c['label']}" + (f": {c['consequence']}" if c["consequence"] else "")
+                  for c in q["choices"]]
+        if q["default"]:
+            lines.append(f"  *Recommended:* {q['default']}")
+        if q["changes_spec"]:
+            lines.append("  *An answer changes the approved spec: an operator approves it again before work goes on.*")
+        lines.append("")
+    return no_ping("\n".join(lines))
+
+
+def ask(job, kind, num, qs, k, who, intro, a):
+    """post round k's questions on issue or PR num, once (a crash posts them again only if they are not there), and
+    record when: the answers count from that comment's time"""
+    mark = QUESTIONS_MARK.format(job.id, k)
+    say(FACTORY_REPO, kind, num, questions_text(qs, k, who, intro), a, mark=mark)
+    if a.dry_run:
+        return
+    cs = comments_api(num)                              # (an issue's or a pull request's)
+    at = next((c["created_at"] for c in cs if mark in c["body"]), None)
+    job.set(asked_at=at or S.now().strftime("%Y-%m-%dT%H:%M:%SZ"), asked_on=[kind, num])
+    label(FACTORY_REPO, "issue", job.get("request") or num, a, add=["awaiting-input"])
+
+
+def waiting(key, what=None):
+    """the status page's 'Waiting for answers': key -> 'what is asked, who answers' (None: no longer waiting)"""
+    w = dict(read_status().get("awaiting") or {})
+    if what:
+        w[key] = what
+    else:
+        w.pop(key, None)
+    update_status(awaiting=w)
+
+
+def answered(job, who, cs):
+    """the open questions' answers if every one is answered, else None (and the status says what is still open)"""
+    qs = job.get("questions") or []
+    got = read_answers(cs, job.get("asked_at") or "", qs, who)
+    left = [q["id"] for q in qs if q["id"] not in got]
+    waiting(job.id, f"{', '.join(left)} (answers from {', '.join(sorted(who))})" if left else None)
+    return None if left else got
+
+
+def pause(job, role, qs, a, kind, num, who):
+    """a planner, builder or fixer asked: the job waits (its phase awaiting-input), the questions go on issue or
+    PR num. A job asks MAX_PAUSES times at most"""
+    k = job.get("pauses", 0) + 1
+    if k > MAX_PAUSES:
+        raise Stop(f"the {role} asked again after {MAX_PAUSES} rounds of questions: the maintainer decides")
+    job.set(phase="awaiting-input", pauses=k, questions=qs, asked_role=role)
+    ask(job, kind, num, qs, k, who, f"**The {role} agent stopped to ask** (it keeps its work so far; nothing runs "
+        "until these are answered).", a)
+
+
+def resume(job, who, approved_at, a):
+    """a paused job's answers, once all are in; None while it waits. An answer to a question that changes the spec
+    needs an operator's approval (agent-ready) given after it: until then it waits, and says so once"""
+    kind, num = job.get("asked_on") or ["issue", job.get("request")]
+    cs = comments_api(num)
+    ans = answered(job, who, cs)
+    if not ans:
+        return None
+    if any(q["changes_spec"] for q in job.get("questions") or []) and \
+            (approved_at or "") <= max(x["at"] for x in ans.values()):
+        say(FACTORY_REPO, kind, num, "An answer here changes the approved spec. An operator puts it into the spec "
+            "(the spec comment on the request) and adds `agent-ready` again; the work goes on from there.", a,
+            mark=f"<!-- factory:reapprove {job.id} {job.get('pauses')} -->")
+        waiting(job.id, "an operator's approval of the spec with the answers in it")
+        return None
+    given = (job.get("answers_given") or []) + [{"questions": job.get("questions"), "answers": ans}]
+    job.set(phase="answered", answers_given=given, questions=None)
+    waiting(job.id)
+    req = job.get("request") or num
+    if "awaiting-input" in labels_of(issue(req) or {}):
+        label(FACTORY_REPO, "issue", req, a, remove=["awaiting-input"])
+    return ans
+
+
+def answers_fence(job):
+    given = job.get("answers_given") or []
+    return fence("answers", "\n".join(f"[{q['id']}] {q['question']}\n  answer: {g['answers'][q['id']]['answer']}"
+                                      for g in given for q in g["questions"] if q["id"] in g["answers"])) \
+        if given else ""
+
+
+def save_wip(box, d, job):
+    """a paused builder's module files (inspected already), kept for its next run"""
+    dst = HOME / "wip" / job.id
+    remove_tree(dst)
+    for f in (box / "modules" / d).rglob("*"):
+        if f.is_file() and not f.is_symlink() and f.name not in ("spec.toml", "PLAN.md", ".DS_Store"):
+            q = dst / f.relative_to(box / "modules" / d)
+            q.parent.mkdir(parents=True, exist_ok=True)
+            q.write_bytes(f.read_bytes())
+    job.set(wip=str(dst))
+
+
+def restore_wip(box, d, job):
+    """the paused run's files into the next run's sandbox (beside the dispatcher's spec.toml and PLAN.md)"""
+    src = Path(job.get("wip") or "/nonexistent")
+    if not src.is_dir():
+        return
+    for f in src.rglob("*"):
+        if f.is_file() and not f.is_symlink():
+            q = box / "modules" / d / f.relative_to(src)
+            q.parent.mkdir(parents=True, exist_ok=True)
+            q.write_bytes(f.read_bytes())
+
+
 # ---- the roles: find work (find_*), do one item (do_*)
 
 def find_triage(st):
     items = ghj("issue", "list", "-R", FACTORY_REPO, "--state", "open", "--label", "module-request", "-L", "50",
                 "--json", "number,labels") or []
     first = [i["number"] for i in items if not {"triaged", "agent-ready", "needs-human", "next-round"} & labels_of(i)
-             and authorized(authorize_triage, i["number"])]
+             and authorized(authorize_triage, i["number"]) and triage_due(i["number"])]
     rounds = [i["number"] for i in items if "next-round" in labels_of(i) and "needs-human" not in labels_of(i)
               and authorized(authorize_round, i["number"])]
     return first + rounds
+
+
+def triage_due(n):
+    """is there triage work on request n that is not waiting for someone? Awaiting input: only once every open
+    question has an authorized answer that was not processed yet (reading comments costs nothing; a run does)"""
+    job = Job(f"triage-{n}")
+    if job.get("state") != "awaiting-input":
+        return True
+    pol = policy()
+    cs = comments_api(n)
+    got = answered(job, answerers(pol, cs), cs)
+    return bool(got) and sha(json.dumps(got, sort_keys=True)) != job.get("answers_seen")
+
+
+def conversation(job):
+    """what was asked and answered so far, for triage's next round"""
+    out = []
+    for r in job.get("history") or []:
+        for q in r["questions"]:
+            ans = (r.get("answers") or {}).get(q["id"])
+            out.append(f"[{q['id']}] {q['question']}\n  answer: " +
+                       (f"{ans['answer']} (from {ans['by']})" if ans else "(none)"))
+    return "\n".join(out)
 
 
 def do_triage(n, a):
@@ -1225,32 +1476,96 @@ def do_triage(n, a):
     got = authorized(triage_input, n)
     if not got:
         return
-    it, cs, ops, _ = got
-    if any(SPEC_MARK in c["body"] and c["user"]["login"] in ops for c in cs):
-        label(FACTORY_REPO, "issue", n, a, add=["triaged"])         # posted before a crash: only the label was missing
-        return
-    data = fence("issue", f"{FACTORY_REPO}#{it['number']}: {it['title']}\n\n{it['body']}\n\n" + "\n\n".join(
-        f"--- comment by {c['user']['login']}:\n{c['body']}" for c in cs))
-    dock = dock_tree()
-    box = HOME / "sandbox" / f"triage-{n}"
-    export(clone(FACTORY_REPO), "origin/main", box)
-    text, entry = agent("triage", data, box, f"issue-{n}", dock, lambda: authorize_triage(n))
-    if entry["outcome"] == "held":
-        stop(FACTORY_REPO, "issue", n, a, entry["why"], f"triage-{n}")
-        return
-    if entry["outcome"] != "ok" or "## Draft spec" not in text:
-        print(f"  triage #{n}: no spec came back ({entry['outcome']})")
-        return
+    it, cs, ops, ev = got
+    job = Job(f"triage-{n}")
     try:
-        spec_block(text)
+        if any(SPEC_MARK in c["body"] and c["user"]["login"] in ops for c in cs):
+            label(FACTORY_REPO, "issue", n, a, add=["triaged"], remove=[x for x in ["awaiting-input"]
+                                                                         if x in labels_of(it)])
+            job.set(state="awaiting-approval")      # posted before a crash: only the labels were missing
+            waiting(job.id)
+            return
+        if job.get("state") == "posting":           # a crash between the run and its post: post, do not run again
+            return publish_triage(n, job, a)
+        pol = policy()
+        all_cs = comments_api(n)
+        who = answerers(pol, all_cs)
+        if job.get("state") == "awaiting-input":
+            ans = answered(job, who, all_cs)
+            if not ans or sha(json.dumps(ans, sort_keys=True)) == job.get("answers_seen"):
+                return                              # still waiting: nothing runs, nothing is spent
+            hist = job.get("history") or []
+            hist[-1]["answers"] = ans                   # (a run that fails is tried again: the rounds bound it)
+            job.set(history=hist)
+        g = authorize_triage(n)
+        if g["rounds"] >= g["max_rounds"]:
+            raise Stop(f"the clarification ran {g['rounds']} times (the allowlist's clarify_rounds) without a spec")
+        if g["budget"] < MIN_RUN_USD:
+            raise Stop(f"the clarification's budget is spent: ${g['session_usd'] - g['budget']:.2f} of "
+                       f"${g['session_usd']:.2f} (the allowlist's clarify_usd)")
+        last = g["rounds"] + 1 >= g["max_rounds"]
+        data = fence("issue", f"{FACTORY_REPO}#{it['number']}: {it['title']}\n\n{it['body']}\n\n" + "\n\n".join(
+            f"--- comment by {c['user']['login']}:\n{c['body']}" for c in cs if "<!-- factory:" not in c["body"])) + \
+            (fence("questions and answers", conversation(job)) if job.get("history") else "") + \
+            f"\nClarification run {g['rounds'] + 1} of at most {g['max_rounds']}" + \
+            (": the last one. Return spec_ready, with your recommended defaults for anything still open.\n"
+             if last else ".\n")
+        job.set(state="clarifying", request=n, session=ev["created_at"])
+        box = HOME / "sandbox" / f"triage-{n}"
+        export(clone(FACTORY_REPO), "origin/main", box)
+        text, entry = agent("triage", data, box, f"issue-{n}", dock_tree(), lambda: authorize_triage(n))
+        if entry["outcome"] == "held":
+            raise Stop(entry["why"])
+        if entry["outcome"] != "ok":
+            job.set(state="awaiting-input" if job.get("questions") else None)
+            print(f"  triage #{n}: the run ended: {entry['outcome']}")
+            return
+        try:
+            res = structured(text) or ({"status": "spec_ready", "spec": text} if "## Draft spec" in text else None)
+            if not res:
+                raise ValueError("neither questions nor a spec came back")
+            if res["status"] == "spec_ready":
+                spec_block(res["spec"])
+            elif last:
+                raise ValueError("it asked again in its last run")
+        except (ValueError, Stop) as e:
+            job.set(state="awaiting-input" if job.get("questions") else None)
+            print(f"  triage #{n}: unusable ({e}); not posted")
+            return
+        job.set(state="posting", result=res,        # what to post survives a crash; the run is not repeated
+                answers_seen=sha(json.dumps((job.get("history") or [{}])[-1].get("answers") or {}, sort_keys=True)))
+        publish_triage(n, job, a)
     except Stop as e:
-        print(f"  triage #{n}: the draft's TOML is unusable ({e}); not posted")
+        waiting(job.id)
+        stop(FACTORY_REPO, "issue", n, a, str(e), f"triage-{n}-{ev['created_at']}")
+
+
+def publish_triage(n, job, a):
+    """post what triage gave: round k's questions (awaiting-input) or the draft spec (awaiting-approval)"""
+    res = job.get("result")
+    if res["status"] == "needs_input":
+        hist = job.get("history") or []
+        k = len(hist) + (0 if hist and hist[-1].get("posting") else 1)
+        if not (hist and hist[-1].get("posting")):
+            hist.append({"round": k, "questions": res["questions"], "posting": True})
+            job.set(history=hist)
+        who = answerers(policy(), comments_api(n))
+        ask(job, "issue", n, res["questions"], k, who, f"**Before drafting the spec, the factory needs a few answers** "
+            f"(round {k}).", a)
+        hist[-1].pop("posting", None)
+        job.set(state="awaiting-input", questions=res["questions"], history=hist, answers_seen=None)
         return
-    say(FACTORY_REPO, "issue", n, f"{SPEC_MARK}\n{text}\n\n---\n*Drafted by the triage agent of the module factory "
-        f"({FACTORY_REPO}). To approve it as it stands, add `agent-ready`. To change it, edit this comment first: the "
-        "builder builds the TOML of the latest of these comments by an operator, and only if an operator added "
-        "`agent-ready` after its last edit.*", a)
-    label(FACTORY_REPO, "issue", n, a, add=["triaged"])
+    extra = "".join(f"\n**{t}:**\n" + "\n".join(f"- {x}" for x in res[k]) + "\n" for k, t in
+                    (("decisions", "Decided in the conversation"), ("defaults", "Proposed defaults"),
+                     ("human_checks", "Remaining human checks")) if res.get(k))
+    say(FACTORY_REPO, "issue", n, f"{SPEC_MARK}\n{no_ping(res['spec'])}\n{no_ping(extra)}\n---\n*Drafted by the "
+        f"triage agent of the module factory ({FACTORY_REPO}). To approve it as it stands, add `agent-ready`. To change "
+        "it, edit this comment first: the builder builds the TOML of the latest of these comments by an operator, and "
+        "only if an operator added `agent-ready` after its last edit.*", a)
+    label(FACTORY_REPO, "issue", n, a, add=["triaged"],
+          remove=["awaiting-input"] if "awaiting-input" in labels_of(issue(n) or {}) else [])
+    job.set(state="awaiting-approval")
+    waiting(job.id)
 
 
 def do_round_triage(n, a):
@@ -1517,10 +1832,19 @@ def make_plan(n, ap, a, job, recheck, start=None, branch=None, g=None):
              f"{k - 1}'s spec.toml and PLAN.md. Plan the changes that bring it to this spec: the spec is the whole "
              "module after this round, not only what is new\n") if k > 1 else \
         f"\nRequest: #{n}\nDirectory: modules/{d}/ (not there yet: the builder makes it)\n"
-    text, entry = agent("planner", fence("spec", ap["toml"]) + where, box, f"issue-{n}", dock_tree(), recheck)
+    text, entry = agent("planner", fence("spec", ap["toml"]) + answers_fence(job) + where, box, f"issue-{n}",
+                        dock_tree(), recheck)
     if entry["outcome"] == "held":
         job.set(phase="held")
         raise Stop(entry["why"])
+    try:
+        res = structured(text) if entry["outcome"] == "ok" else None
+    except ValueError:
+        res = None
+    if res and res["status"] == "needs_input":
+        job.set(plan_tries=tries)                       # a question is not a failed plan
+        pause(job, "planner", res["questions"], a, "issue", n, answerers(policy(), comments_api(n)))
+        return None
     if entry["outcome"] != "ok" or not text.startswith("# Plan"):
         job.set(phase="plan failed", why=entry["outcome"] if entry["outcome"] != "ok" else "no plan came back")
         print(f"  planner #{n}: no plan ({job.get('why')}; run {tries + 1} of {PLAN_TRIES})")
@@ -1576,8 +1900,11 @@ def do_builder(n, a):
     try:
         if not a.spec and (reconcile_build(n, ap, a) if k == 1 else reconcile_round(n, ap, a, job)):
             return
-        if job.get("spec") and job.get("spec") != ap["sha"]:
-            job.d = {}                                  # a new spec (approved again): its own attempts
+        if job.get("spec") and job.get("spec") != ap["sha"]:  # a new spec (approved again): its own attempts;
+            job.d = {k: job.d[k] for k in ("wip", "answers_given", "pauses") if k in job.d}  # its answers, its work
+        if job.get("phase") == "awaiting-input" and not a.spec:
+            if resume(job, answerers(policy(), comments_api(n)), (g or {}).get("at"), a) is None:
+                return                                  # still waiting: nothing runs, nothing is spent
         wt = HOME / "wt" / (f"build-{d}" if k == 1 else f"build-{d}-r{k}")
         resumable = job.get("phase") in ("committed", "verified") and job.get("commit") and wt.exists() and \
             git("rev-parse", "HEAD", cwd=wt, check=False).strip() == job.get("commit")
@@ -1618,10 +1945,12 @@ def do_builder(n, a):
                               trail)
             dock = dock_tree()
             box = HOME / "sandbox" / f"build-{d}"
-            before = export(wt, spec_sha, box)
+            export(wt, spec_sha, box)
+            restore_wip(box, d, job)                    # a run that stopped to ask: its work goes on
+            before = manifest(box)
             job.set(trusted=trusted_head())
             earlier = job.get("notes")
-            text, entry = agent("builder", fence("spec", ap["toml"]) + fence("plan", plan) +
+            text, entry = agent("builder", fence("spec", ap["toml"]) + fence("plan", plan) + answers_fence(job) +
                                 (fence("previous attempt", earlier) if earlier else "") +
                                 (f"\nRequest: {FACTORY_REPO}#{n}\nDirectory: modules/{d}/ (spec.toml and PLAN.md are "
                                  "there, as the dispatcher wrote them: do not change either)\n" if k == 1 else
@@ -1640,6 +1969,20 @@ def do_builder(n, a):
                 job.set(phase="failed", why=entry["outcome"])
                 print(f"  builder #{n}: the run ended: {entry['outcome']} (attempt {job.get('attempts')} of "
                       f"{BUILD_TRIES})")
+                return
+            try:
+                res = structured(text)
+            except ValueError:
+                res = None
+            if res and res["status"] == "needs_input" and not a.spec:
+                bad = inspect(box, before, d, spec_text)
+                if bad:
+                    job.set(phase="rejected", violations=bad)
+                    raise Stop("the builder's work broke the factory's rules, so nothing was published:\n\n" +
+                               "\n".join(f"- {b}" for b in bad[:20]))
+                save_wip(box, d, job)
+                job.set(attempts=job.get("attempts") - 1)       # a question is not a failed attempt
+                pause(job, "builder", res["questions"], a, "issue", n, answerers(policy(), comments_api(n)))
                 return
             bad = inspect(box, before, d, spec_text)
             if bad:
@@ -1698,6 +2041,7 @@ def do_fixer(n, a):
     if not g0:
         return
     p = pr(FACTORY_REPO, n)
+    req = (job_for_pr(FACTORY_REPO, n) or Job("none")).get("request")
     sha0, branch = p["headRefOid"], p["headRefName"]
 
     def recheck():
@@ -1710,6 +2054,9 @@ def do_fixer(n, a):
     job = Job(f"fix-{n}-{sha0[:12]}")
     if job.get("phase") == "pushed":
         return                                          # fixed already; CI runs on the new commit
+    who = answerers(policy(), comments_api(req) if req else [])
+    if job.get("phase") == "awaiting-input" and resume(job, who, g0.get("at"), a) is None:
+        return                                          # still waiting: nothing runs, nothing is spent
     try:
         run = check_run(FACTORY_REPO, branch, sha0)
         if not run or run[1] != "failure":
@@ -1745,13 +2092,21 @@ def do_fixer(n, a):
         comments = "\n\n".join(f"--- {c['author']['login']} (operator):\n{c['body']}"
                                for c in p["comments"] if c["author"]["login"] in ops)    # others' are not input
         text, entry = agent("fixer", fence("report", report or "(no FAIL lines in the CI log: run the check)") +
-                            fence("spec", spec_text or "") + fence("comments", comments) +
+                            fence("spec", spec_text or "") + fence("comments", comments) + answers_fence(job) +
                             f"\nDirectory: modules/{d}/\n", box, f"pr-{n}", dock, recheck, module=d)
         if entry["outcome"] == "held":
             job.set(phase="held")
             raise Stop(entry["why"])
         if entry["outcome"] != "ok":
             job.set(phase="failed", why=entry["outcome"])
+            return
+        try:
+            res = structured(text)
+        except ValueError:
+            res = None
+        if res and res["status"] == "needs_input":
+            job.set(request=req)
+            pause(job, "fixer", res["questions"], a, "pr", n, who)
             return
         bad = inspect(box, before, d, spec_text)
         if bad:
