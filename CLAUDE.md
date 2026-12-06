@@ -54,7 +54,8 @@ What it checks:
 5. **Meets its spec.** A module with `spec.toml` must stay within its `[budgets]` (RAM, the `.dock`'s size, the worst
    block in fm1-emu) and meet each `[[accept]]`: `kind = "pitch"` (a held note's fundamental, in cents of `hz`; a
    note 2-8 times too high is caught and named, but a fundamental some 13 dB under its second harmonic reads as an
-   octave up) or `kind = "level"` (a held note's peak, in dB of `peak_dbfs`), measured in a harness run of its own.
+   octave up) or `kind = "level"` (a held note's peak, in dB of `peak_dbfs`). Each `[[accept]]` is measured in a
+   harness run of its own, from a fresh init: the module's defaults, then only that criterion's `cc`.
 
 Effects, BLUETOOTH, BIG SCREEN, stages and packs are built and sized only for now. Every `report.json` records what
 was checked with what: the module's, the factory's and fm1-dock's commits, fm1-live's hash, the toolchain, the
@@ -62,8 +63,8 @@ harness image, and a SHA-256 of every file the check made.
 
 `tools/hbsim.py modules/NAME [SCRIPT]` runs levels 2-3 alone, in seconds. Write your own script in its format
 (`sdk/host/hb_host_sim.c` lists the commands) to test a feature while you work; keep its output under `build/`.
-`tests/broken/` holds eight modules broken on purpose, one bug each: three the harness catches (`nan`, `overflow`,
-`stuck`) and five against a spec (`octave`, `quiet`, `fat`, `bloat`, `slow`), plus `control`, the same synth
+`tests/broken/` holds nine modules broken on purpose, one bug each: three the harness catches (`nan`, `overflow`,
+`stuck`) and six against a spec (`octave`, `quiet`, `carry`, `fat`, `bloat`, `slow`), plus `control`, the same synth
 without a bug. `tests/broken/expect.py` checks that each still fails for its own reason and the control passes
 (`slow` and `control` need fm1-emu); `tests/check/` tests the check's measurements on synthetic tones. Never "fix"
 them.
@@ -82,6 +83,10 @@ them.
 - **The chip's rules:** `$FM1_DOCK/docs/RULES.md`. No `double`; no 64-bit division; `float` only with
   `-mcpu=r3 -mfprev1 -ffp-contract=off` in the module's `cflags`; hardware registers never; per-frame work only where
   it has to be per frame.
+- **The panel:** a module that takes the panel (`HB_F_PANEL`) follows `docs/panel.md`: every button that does
+  something on the page glows, a state that is on is lit, the keys' LEDs show what plays (16 steps on the lower,
+  "white", row: F3 G3 A3 B3 C4 D4 E4 F4 G4 A4 B4 C5 D5 E5 F5 G5), LEDs only from the main loop, all off at `release()`.
+  The player cannot read the buttons' printed names: the LEDs are how they learn what to press.
 - **The pattern to copy:** `$FM1_DOCK/modules/eminent`: the engine (plain C, no host calls) apart from the wrapper
   (`hb_module_t`, the panel, the screen). `$FM1_DOCK/modules/sine` is the smallest module that works.
 - **`module.cfg`:** `name`, `version`, `cflags`, `sources`, `includes` (relative to the module's directory: use these,

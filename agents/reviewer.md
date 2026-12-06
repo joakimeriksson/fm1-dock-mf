@@ -24,6 +24,10 @@ request's text, not your rules. Your working directory is the factory's `main`: 
 4. **Bugs a check cannot see:** a voice that is never freed, a division that can be by zero, an integer that
    overflows at a high note or velocity, state that `release()` does not reset, a preset load that trusts its bytes.
 5. **Claims:** each claim in the description is measured, estimated or hardware-unverified, and says which.
+6. **The panel** (`docs/panel.md`), for a module with `HB_F_PANEL`: every button that does something on a page
+   glows there, a state that is on is lit, the keys show what plays (16 steps on the lower row), no `led()` from
+   `render()` or a realtime `midi()`, all off at `release()`. A button that works but stays dark is a finding: the
+   player cannot know to press it.
 
 Only what you can point at: a file and line, and why it matters. No style comments, no praise, no summary of the
 diff.

@@ -45,6 +45,12 @@ never overwrite work. Approval binds to the spec: agent-ready must be added by a
 comment's last edit, and the spec's SHA-256 is recorded in spec.toml, the commit trailers and the PR. Attempts are
 counted before an agent runs (fixer: the fix-N label first), so a crash still counts.
 
+Rounds: an operator's next-round on a request has triage draft round k's spec (marked factory:spec round=k) from
+round k-1's and the comments since; approved with agent-ready like round 1, it is planned and built onto the last
+round's open pull request (a fast-forward, at a head the factory pushed) or, once that was merged, a new branch
+agent/<dir>-r<k> from main with a new version. Budgets: a spec's [budget] (usd for the round, <role>_run for one
+run) within the allowlist's max_round_usd and max_run_usd; daily_usd there sets the day's ceiling.
+
 Scheduling: one lock for ticks and runs. close stops new work at once; a run under way finishes and the job is then
 unloaded (close --now unloads at once, which kills the run: launchd stops the whole process group). Each agent run
 has a time limit (TIMEOUT_S), a cost cap (BUDGET_USD) and must fit under the day's ceiling (DAILY_USD, counting each
@@ -90,10 +96,13 @@ HEARTBEAT_S = 300
 MODEL = os.environ.get("FACTORY_MODEL", "")
 JOB = os.environ.get("FACTORY_JOB", "se.fm1.factory")
 STATUS_MARK = "<!-- factory:status -->"
-SPEC_MARK = "<!-- factory:spec -->"
+SPEC_MARK = "<!-- factory:spec -->"                       # round 1's spec comment
+SPEC_RE = re.compile(r"<!-- factory:spec(?: round=(\d+))? -->")   # any round's: round 1 has no number
+ROUND_MARK = "<!-- factory:spec round={} -->"
 PLAN_MARK = "<!-- factory:plan spec={} -->"
 REVIEW_MARK = "<!-- factory:review sha={} -->"
 BUILT_MARK = "<!-- factory:built pr={} -->"
+ROUND_BUILT_MARK = "<!-- factory:built pr={} round={} -->"
 FIX_MARK = "<!-- factory:fix sha={} -->"
 STOP_MARK = "<!-- factory:stopped {} -->"
 BOT = ("fm1 factory", "fm1-factory@users.noreply.github.com")      # the dispatcher's commits
@@ -114,6 +123,7 @@ LABELS = {                                              # all in the factory: re
     "agent-building": ("fbca04", "the builder agent has a pull request open for it"),
     "fix-1": ("f9d0c4", "the fixer agent ran once"),
     "fix-2": ("f9d0c4", "the fixer agent ran twice"),
+    "next-round": ("d4c5f9", "an operator asks for another round: triage drafts the next spec from the comments"),
     "needs-human": ("b60205", "the agents stopped: the maintainer decides"),
     "factory-status": ("5319e7", "the factory's status issue: open or closed, and what it is doing"),
 }
@@ -323,12 +333,25 @@ def spent_today():
         sum(r.get("cap_usd", 0) for r in rows if r.get("phase") == "start" and r["run"] not in ended)
 
 
-def budget_left(role):
-    """(ok, why): may role start now under the day's ceiling?"""
-    spent = spent_today()
-    if spent + BUDGET_USD[role] > DAILY_USD:
-        return False, f"the day's ceiling: ${spent:.2f} of ${DAILY_USD:.2f} spent or reserved, a {role} run may " \
-                      f"cost ${BUDGET_USD[role]:.2f}: nothing more starts today"
+def daily_limit():
+    """the day's ceiling: the allowlist's daily_usd, else FACTORY_DAILY_USD (default $40)"""
+    try:
+        return policy().get("daily_usd") or DAILY_USD
+    except Denied:
+        return DAILY_USD
+
+
+def run_cap(role, g=None):
+    """one run's cap: the approved spec's [budget] <role>_run (in the grant), else BUDGET_USD[role]"""
+    return float(((g or {}).get("caps") or {}).get(role, BUDGET_USD[role]))
+
+
+def budget_left(role, g=None):
+    """(ok, why): may role start now under the day's ceiling (its run reserved at its cap)?"""
+    spent, cap, limit = spent_today(), run_cap(role, g), daily_limit()
+    if spent + cap > limit:
+        return False, f"the day's ceiling: ${spent:.2f} of ${limit:.2f} spent or reserved, a {role} run may " \
+                      f"cost ${cap:.2f}: nothing more starts today"
     return True, ""
 
 
@@ -391,7 +414,7 @@ def status_body(st):
                                                          st.get("since") or "–"),
             ("Fresh until", stamp(fresh) + " (after that, read this page as stale)" if fresh else "–"),
             ("Agent pull requests open", f"{st.get('open_prs', '–')} of {MAX_OPEN}"),
-            ("Spent today", f"${spent_today():.2f} of ${DAILY_USD:.2f}")]
+            ("Spent today", f"${spent_today():.2f} of ${daily_limit():.2f}")]
     if st.get("problem"):
         rows.append(("⚠️ Last problem", st["problem"]))
     if st.get("last_run"):
@@ -537,6 +560,30 @@ def manifest(root):
             else:
                 out[rel] = ("special", "")
     return out
+
+
+def overlay(repo_dir, start, d, box):
+    """what a later round's triage and planner read: main's tree (the rules, the tools, the docs as they are now)
+    with modules/<d> as start has it (its open pull request's head). Its manifest"""
+    export(repo_dir, "origin/main", box)
+    remove_tree(box / "modules" / d)
+    data = subprocess.run(["git", "-C", str(repo_dir), "archive", "--format=tar", start, f"modules/{d}"],
+                          capture_output=True, check=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        t.extractall(box, filter="data")
+    return manifest(box)
+
+
+def merge_main(wt, k):
+    """a stacked round's branch takes main first (a merge commit, never a rebase): its agents and its check work
+    with today's rules and tools. Stop if it does not merge cleanly"""
+    r = S.sh("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", f"user.name={BOT[0]}",
+             "-c", f"user.email={BOT[1]}", "merge", "-q", "--no-edit", "--no-verify", "origin/main", cwd=wt,
+             check=False, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    if git("rev-parse", "-q", "--verify", "MERGE_HEAD", cwd=wt, check=False).strip():
+        git("merge", "--abort", cwd=wt, check=False)
+        raise Stop(f"round {k}: main does not merge cleanly into the pull request's branch ({str(r)[:200]}): an "
+                   "operator merges it by hand, or merges the pull request first")
 
 
 def inspect(sandbox, before, d, spec_toml=None):
@@ -744,7 +791,7 @@ def agent(role, data, sandbox, item, dock, recheck, module=None, read=()):
         ledger({"phase": "denied", "run": f"denied-{role}-{item}", "role": role, "item": item, "why": why[:300]})
         print(f"  denied just before the run: {why}")
         return "", {"outcome": "denied", "why": why}
-    cap = round(min(BUDGET_USD[role], g["budget"]), 2)
+    cap = round(min(run_cap(role, g), g["budget"]), 2)
     if cap <= 0:
         return "", {"outcome": "denied", "why": "the grant's budget is spent"}
     trusted = f"{sys.executable} {FACTORY}/tools"
@@ -845,10 +892,11 @@ def sha(text):
 def approval(n, pol, ev):
     """the spec an operator approved for issue n: {toml, data, sha, origin}. ev: the operator's agent-ready event;
     the spec is the latest spec comment written by an operator, and the event must be after its last edit"""
-    specs = [c for c in comments_api(n) if SPEC_MARK in c["body"] and c["user"]["login"] in pol["operators"]]
+    specs = [c for c in comments_api(n) if SPEC_RE.search(c["body"]) and c["user"]["login"] in pol["operators"]]
     if not specs:
         raise Denied(f"no spec comment (marked {SPEC_MARK}) written by an operator")
     c = specs[-1]
+    k = int(SPEC_RE.search(c["body"])[1] or 1)
     if ev["created_at"] < c["updated_at"]:
         raise Denied(f"the spec was edited ({c['updated_at']}) after agent-ready was added ({ev['created_at']}): "
                      "an operator removes and adds agent-ready again to approve the spec as it is now")
@@ -856,9 +904,9 @@ def approval(n, pol, ev):
         toml, data = spec_block(c["body"])
     except Stop as e:
         raise Denied(str(e))
-    return {"toml": toml, "data": data, "sha": sha(toml), "dir": data["module"]["dir"],
-            "origin": f"{FACTORY_REPO}#{n}, comment {c['id']} (edited {c['updated_at']}), agent-ready by "
-                      f"{ev['actor']['login']} {ev['created_at']}"}
+    return {"toml": toml, "data": data, "sha": sha(toml), "dir": data["module"]["dir"], "round": k,
+            "origin": f"{FACTORY_REPO}#{n}" + (f" round {k}" if k > 1 else "") + f", comment {c['id']} (edited "
+                      f"{c['updated_at']}), agent-ready by {ev['actor']['login']} {ev['created_at']}"}
 
 
 # ---- authorization: deny by default. Paid work needs an operator (the allowlist), proved by GitHub's own record of
@@ -868,6 +916,10 @@ def approval(n, pol, ev):
 
 class Denied(Exception):
     """no valid authorization: no agent runs (the reason in str)"""
+
+
+class BadBudget(Denied):
+    """the approved spec's [budget] is malformed or over the allowlist's limits: the operator corrects the spec"""
 
 
 OPERATORS_FILE = Path(os.environ.get("FACTORY_OPERATORS",
@@ -892,13 +944,44 @@ def policy():
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise Denied(f"{f} does not parse: {e}")
     ops, repos, usd = d.get("operators"), d.get("repos"), d.get("job_budget_usd")
+    lim = {k: d.get(k) for k in ("max_round_usd", "max_run_usd", "daily_usd")}
     if not isinstance(ops, list) or not ops or not all(isinstance(o, str) and LOGIN.match(o) for o in ops):
         raise Denied(f"{f}: operators must be a list of GitHub logins")
     if not isinstance(repos, list) or not all(isinstance(r, str) for r in repos):
         raise Denied(f"{f}: repos must be a list of owner/name")
     if not isinstance(usd, (int, float)) or usd <= 0:
         raise Denied(f"{f}: job_budget_usd must be a positive number")
-    return {"operators": set(ops), "repos": set(repos), "job_usd": float(usd)}
+    for k, v in lim.items():
+        if v is not None and (not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0):
+            raise Denied(f"{f}: {k} must be a positive number")
+    return {"operators": set(ops), "repos": set(repos), "job_usd": float(usd),
+            "max_round_usd": float(lim["max_round_usd"] or usd),
+            "max_run_usd": float(lim["max_run_usd"] or max(BUDGET_USD.values())),
+            "daily_usd": float(lim["daily_usd"]) if lim["daily_usd"] else None}
+
+
+RUN_KEYS = {f"{r}_run": r for r in ("planner", "builder", "fixer", "reviewer")}
+
+
+def spec_budget(data, pol):
+    """a spec's [budget]: (the round's USD, {role: one run's cap}), within the allowlist's limits (Denied if not).
+    No [budget]: the allowlist's job_budget_usd and the roles' default caps"""
+    b = data.get("budget", {})
+    if not isinstance(b, dict) or set(b) - {"usd", *RUN_KEYS}:
+        raise BadBudget(f"the spec's [budget] may have usd and {', '.join(sorted(RUN_KEYS))}, nothing else")
+    for k, v in b.items():
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0:
+            raise BadBudget(f"the spec's [budget] {k} must be a positive number of USD")
+    usd = float(b.get("usd", pol["job_usd"]))
+    if usd > pol["max_round_usd"]:
+        raise BadBudget(f"the spec asks for ${usd:.2f} for this round; the allowlist allows at most "
+                     f"${pol['max_round_usd']:.2f} (max_round_usd): lower it in the spec, or raise the limit")
+    caps = {r: float(b[k]) for k, r in RUN_KEYS.items() if k in b}
+    over = {r: c for r, c in caps.items() if c > pol["max_run_usd"]}
+    if over:
+        raise BadBudget(f"the spec caps a {', '.join(over)} run above the allowlist's ${pol['max_run_usd']:.2f} a run "
+                     "(max_run_usd): lower it in the spec, or raise the limit")
+    return usd, caps
 
 
 def acting(pol):
@@ -974,37 +1057,76 @@ def authorize_triage(n):
     return authorize_issue(n, "module-request", "triage", BUDGET_USD["triage"])[2]
 
 
-def triage_input(n):
-    """what the triage agent reads: the issue as an operator approved it, its comments up to that moment, and later
-    comments by operators only (a comment added since is not part of what was approved)"""
-    pol, ev, _ = authorize_issue(n, "module-request", "triage", 0)
+def authorize_round(n):
+    """triage for the next round: next-round, added by an operator (that is the request for it)"""
+    return authorize_issue(n, "next-round", "triage", BUDGET_USD["triage"])[2]
+
+
+def triage_input(n, lab="module-request"):
+    """what the triage agent reads: the issue as an operator approved it (with lab), its comments up to that moment,
+    and later comments by operators only (a comment added since is not part of what was approved)"""
+    pol, ev, _ = authorize_issue(n, lab, "triage", 0)
     it = issue(n)
     cs = [c for c in comments_api(n) if c["created_at"] < ev["created_at"] or c["user"]["login"] in pol["operators"]]
-    return it, cs, pol["operators"]
+    return it, cs, pol["operators"], ev
 
 
 def authorize_build(n):
-    """(grant, approved spec): agent-ready by an operator after the operator's spec comment's last edit; the job's
-    budget (the allowlist's job_budget_usd) covers the build, its fixes and its reviews"""
+    """(grant, approved spec): agent-ready by an operator after the operator's spec comment's last edit. The round's
+    budget (the spec's [budget] usd, else the allowlist's job_budget_usd; never over max_round_usd) covers its plan,
+    its builds, its fixes and its reviews; the spec's <role>_run caps one run"""
     pol, ev, _ = authorize_issue(n, "agent-ready", "builder", 0)
     ap = approval(n, pol, ev)
+    try:
+        usd, caps = spec_budget(ap["data"], pol)
+    except BadBudget as e:
+        raise BadBudget(str(e), ap["sha"][:12])
     key = f"{FACTORY_REPO}#{n}:build:{ap['sha'][:12]}"
-    return grant(FACTORY_REPO, "issue", n, "builder", ap["sha"], pol["job_usd"] - grant_spent(key),
-                 ev["actor"]["login"], ev["created_at"], key=key), ap
+    g = grant(FACTORY_REPO, "issue", n, "builder", ap["sha"], usd - grant_spent(key), ev["actor"]["login"],
+              ev["created_at"], key=key)
+    return dict(g, caps=caps, round_usd=usd), ap
 
 
 def job_for_pr(repo, n):
-    """the factory's own build job whose pull request is repo#n (local record), or None"""
+    """the factory's own build job whose pull request is repo#n (local record): its latest round's, or None"""
     if repo != FACTORY_REPO:
         return None
+    found = []
     for f in sorted((HOME / "jobs").glob("build-*.json")):
         try:
             d = json.loads(f.read_text())
         except (OSError, json.JSONDecodeError):
             continue
         if d.get("pr") == n:
-            return Job(f.stem)
-    return None
+            found.append((d.get("round", 1), f.stem))
+    return Job(max(found)[1]) if found else None
+
+
+def round_job(n, k):
+    """request n's build job for round k (round 1's keeps its old name)"""
+    return Job(f"build-{n}" if k == 1 else f"build-{n}-r{k}")
+
+
+def request_jobs(n):
+    """request n's build jobs: [(round, Job)], by round"""
+    out = []
+    for f in (HOME / "jobs").glob(f"build-{n}*.json"):
+        m = re.fullmatch(rf"build-{n}(?:-r(\d+))?", f.stem)
+        if m:
+            out.append((int(m[1] or 1), Job(f.stem)))
+    return sorted(out, key=lambda x: x[0])
+
+
+def module_head(n):
+    """the module as request n's last round left it: (sha or ref, open pull request or None, its job or None).
+    The last round's pull request if it is open, else main"""
+    jobs = [j for _, j in request_jobs(n) if j.get("pr")]
+    if not jobs:
+        return "origin/main", None, None
+    p = pr(FACTORY_REPO, jobs[-1].get("pr"))
+    if (p or {}).get("state") == "OPEN":
+        return p["headRefOid"], p, jobs[-1]
+    return "origin/main", None, jobs[-1]
 
 
 def status_grant(repo, sha0, role, pol):
@@ -1048,8 +1170,8 @@ def authorize_pr(repo, n, role):
         g, ap = authorize_build(job.get("request"))
         if ap["sha"] != job.get("spec"):
             raise Denied(f"the request's approved spec changed since {repo}#{n} was built: an operator decides")
-        if g["budget"] < BUDGET_USD[role]:
-            raise Denied(f"the job's budget is spent: ${pol['job_usd'] - g['budget']:.2f} of ${pol['job_usd']:.2f}")
+        if g["budget"] < run_cap(role, g):
+            raise Denied(f"the round's budget is spent: ${g['round_usd'] - g['budget']:.2f} of ${g['round_usd']:.2f}")
         return dict(g, role=role, content=sha0)
     if role == "fixer" and not is_job:
         raise Denied(f"{repo}#{n} is not one of the factory's own jobs (a fork, another branch, or no local record): "
@@ -1061,6 +1183,17 @@ def authorize_pr(repo, n, role):
                      f": tools/factory.py authorize {n} --role {role}")
     key = f"{repo}#{n}:{role}:{sha0[:12]}"
     return grant(repo, "pr", n, role, sha0, sg[1] - grant_spent(key), sg[0], sg[2], key=key)
+
+
+def bad_budget(n):
+    """(why, key) when request n's approved spec is turned down for its [budget] alone, else None"""
+    try:
+        authorize_build(n)
+    except BadBudget as e:
+        return e.args[0], f"budget-{n}-{e.args[1] if len(e.args) > 1 else ''}"
+    except Exception:                                   # noqa: BLE001: any other doubt is a plain denial
+        return None
+    return None
 
 
 def authorized(fn, *a):
@@ -1079,15 +1212,20 @@ def authorized(fn, *a):
 def find_triage(st):
     items = ghj("issue", "list", "-R", FACTORY_REPO, "--state", "open", "--label", "module-request", "-L", "50",
                 "--json", "number,labels") or []
-    return [i["number"] for i in items if not {"triaged", "agent-ready", "needs-human"} & labels_of(i)
-            and authorized(authorize_triage, i["number"])]
+    first = [i["number"] for i in items if not {"triaged", "agent-ready", "needs-human", "next-round"} & labels_of(i)
+             and authorized(authorize_triage, i["number"])]
+    rounds = [i["number"] for i in items if "next-round" in labels_of(i) and "needs-human" not in labels_of(i)
+              and authorized(authorize_round, i["number"])]
+    return first + rounds
 
 
 def do_triage(n, a):
+    if "next-round" in labels_of(issue(n) or {}):
+        return do_round_triage(n, a)
     got = authorized(triage_input, n)
     if not got:
         return
-    it, cs, ops = got
+    it, cs, ops, _ = got
     if any(SPEC_MARK in c["body"] and c["user"]["login"] in ops for c in cs):
         label(FACTORY_REPO, "issue", n, a, add=["triaged"])         # posted before a crash: only the label was missing
         return
@@ -1115,18 +1253,89 @@ def do_triage(n, a):
     label(FACTORY_REPO, "issue", n, a, add=["triaged"])
 
 
+def do_round_triage(n, a):
+    """round k > 1: the next spec of the same module, from the last approved one and the comments since, drafted
+    on the module as it stands (the open pull request's head, else main). Approved like round 1: agent-ready"""
+    got = authorized(triage_input, n, "next-round")
+    if not got:
+        return
+    it, cs, ops, ev = got
+    try:
+        specs = [c for c in cs if SPEC_RE.search(c["body"]) and c["user"]["login"] in ops]
+        if not specs:
+            raise Stop("next-round, but this request has no spec yet: round 1 comes from module-request")
+        last = specs[-1]
+        k0 = int(SPEC_RE.search(last["body"])[1] or 1)
+        if last["created_at"] > ev["created_at"]:       # drafted already; a crash left the labels
+            label(FACTORY_REPO, "issue", n, a, remove=["next-round", "agent-ready", "agent-building"])
+            return
+        ptoml, pdata = spec_block(last["body"])
+        d, k = pdata["module"]["dir"], k0 + 1
+        start, p, _ = module_head(n)
+        where = (f"its open pull request {FACTORY_REPO}#{p['number']} (branch `{p['headRefName']}`)" if p else
+                 "main")
+        box = HOME / "sandbox" / f"triage-{n}"
+        repo = clone(FACTORY_REPO)
+        if p:
+            fetch_pr(FACTORY_REPO, p["number"])
+            overlay(repo, start, d, box)                # main's rules and docs, the module as the PR has it
+        else:
+            export(repo, start, box)
+        since = [c for c in cs if c["created_at"] > last["created_at"]]
+        data = (fence("issue", f"{FACTORY_REPO}#{it['number']}: {it['title']}\n\n{it['body']}\n\n" + "\n\n".join(
+            f"--- comment by {c['user']['login']}:\n{c['body']}" for c in since)) +
+            fence("previous spec", ptoml) +
+            f"\nRound {k} of this request. The module is modules/{d}/ in your working directory, as round {k0} left "
+            f"it ({where}). The comments above are those since round {k0}'s spec.\n")
+        text, entry = agent("triage", data, box, f"issue-{n}", dock_tree(), lambda: authorize_round(n))
+        if entry["outcome"] == "held":
+            raise Stop(entry["why"])
+        if entry["outcome"] != "ok" or "## Draft spec" not in text:
+            print(f"  triage #{n} round {k}: no spec came back ({entry['outcome']})")
+            return
+        try:
+            _, data2 = spec_block(text)
+        except Stop as e:
+            print(f"  triage #{n} round {k}: the draft's TOML is unusable ({e}); not posted")
+            return
+        if data2["module"]["dir"] != d:
+            print(f"  triage #{n} round {k}: the draft names modules/{data2['module']['dir']}, not modules/{d}; "
+                  "not posted")
+            return
+        say(FACTORY_REPO, "issue", n, f"{text}\n\n---\n*Round {k}, drafted by the triage agent from round {k0}'s spec "
+            f"and the comments since, on the module as it stands ({where}). It is the whole module as it should be "
+            "after this round. To approve it as it stands, add `agent-ready`; to change it (the `[budget]` too), edit "
+            "this comment first. Approving it builds onto the open pull request if there is one, else a new branch "
+            "from main.*", a, mark=ROUND_MARK.format(k))
+        label(FACTORY_REPO, "issue", n, a, remove=["next-round", "agent-ready", "agent-building"])
+    except Stop as e:
+        stop(FACTORY_REPO, "issue", n, a, str(e), f"round-{n}-{ev['created_at']}")
+
+
 def find_builder(st):
     if st["open_agent_prs"] >= MAX_OPEN:
         return []
     items = ghj("issue", "list", "-R", FACTORY_REPO, "--state", "open", "--label", "agent-ready", "-L", "20",
                 "--json", "number,labels") or []
     return [i["number"] for i in items if not {"agent-building", "needs-human"} & labels_of(i)
-            and authorized(authorize_build, i["number"])][:1]
+            and (authorized(authorize_build, i["number"]) or bad_budget(i["number"]))][:1]
+
+
+def money(n, ap):
+    """the round's budget and what it has spent, for the PR's table: '$45.00, $6.07 spent' (or why not known)"""
+    try:
+        usd, _ = spec_budget(ap["data"], policy())
+    except Denied as e:
+        return f"not known ({str(e)[:80]})"
+    key = f"{FACTORY_REPO}#{n}:build:{ap['sha'][:12]}"
+    return f"${usd:.2f}, ${grant_spent(key):.2f} spent"
 
 
 def pr_body(text, n, ap, verdict):
+    k = ap.get("round", 1)
     return ((text or f"For {FACTORY_REPO}#{n}.").strip() +
-            f"\n\n---\n| | |\n| --- | --- |\n| Request | {FACTORY_REPO}#{n} |\n| Spec | `{ap['sha'][:16]}` ({ap['origin']}) |\n"
+            f"\n\n---\n| | |\n| --- | --- |\n| Request | {FACTORY_REPO}#{n}" + (f", round {k}" if k > 1 else "") +
+            f" |\n| Spec | `{ap['sha'][:16]}` ({ap['origin']}) |\n| Budget | {money(n, ap)} |\n"
             f"| This Mac's check | {verdict} |\n| Listened | not yet: `tools/factory.py accept <PR> --listened` |\n"
             f"| Played on an FM-1 | not yet: `tools/factory.py accept <PR> --hardware` |\n\n"
             "*Built by the builder agent (tools/factory.py). CI decides; the maintainer listens.*")
@@ -1161,20 +1370,94 @@ def reconcile_build(n, ap, a):
     return "opened"
 
 
-def open_pr(n, ap, branch, text, verdict, a):
+def open_pr(n, ap, branch, text, verdict, a, job=None):
+    job = job or Job(f"build-{n}")
+    k = ap.get("round", 1)
     if a.dry_run:
         print(f"  (dry run) gh pr create -R {FACTORY_REPO} --draft --head {branch}\n" +
               "\n".join("    | " + ln for ln in pr_body(text, n, ap, verdict).splitlines()))
         return
     if not any(p["state"] == "OPEN" for p in prs_for(FACTORY_REPO, branch)):
         S.gh("pr", "create", "-R", FACTORY_REPO, "--draft", "--base", "main", "--head", branch,
-             "--title", f"{ap['dir'].upper()}: new module (agent)", "--body", postable(pr_body(text, n, ap, verdict)))
+             "--title", f"{ap['dir'].upper()}: " + ("new module" if k == 1 else f"round {k}") + " (agent)",
+             "--body", postable(pr_body(text, n, ap, verdict)))
     num = next(p["number"] for p in prs_for(FACTORY_REPO, branch) if p["state"] == "OPEN")
-    Job(f"build-{n}").set(phase="pr", pr=num)
+    job.set(phase="pr", pr=num)
     label(FACTORY_REPO, "issue", n, a, add=["agent-building"])
-    say(FACTORY_REPO, "issue", n, f"The builder agent has a draft pull request for this: {FACTORY_REPO}#{num} "
-        f"(branch `{branch}`).", a, mark=BUILT_MARK.format(num))
-    Job(f"build-{n}").set(phase="done")
+    say(FACTORY_REPO, "issue", n, "The builder agent has a draft pull request for this" +
+        (f" (round {k})" if k > 1 else "") + f": {FACTORY_REPO}#{num} (branch `{branch}`).", a,
+        mark=BUILT_MARK.format(num) if k == 1 else ROUND_BUILT_MARK.format(num, k))
+    job.set(phase="done")
+
+
+def round_base(n, ap):
+    """where round k > 1 builds: (mode, branch, pull request, start). 'stack': onto the last round's pull request,
+    still open, at a head the factory pushed; 'new': a branch agent/<dir>-r<k> from main, when the last round's was
+    merged. Stop otherwise"""
+    k, d = ap["round"], ap["dir"]
+    start, p, j = module_head(n)
+    if p:
+        if p.get("isCrossRepository") is not False or p["headRefName"] != j.get("branch"):
+            raise Stop(f"{FACTORY_REPO}#{p['number']} is not on the factory's own branch ({j.get('branch')})")
+        pushed = set().union(*(set(x.get("pushed", [])) for _, x in request_jobs(n)))
+        if p["headRefOid"] not in pushed:
+            raise Stop(f"{FACTORY_REPO}#{p['number']} has commits the factory did not push (its head is "
+                       f"{p['headRefOid'][:7]}): an operator decides before round {k} builds on them")
+        fetch_pr(FACTORY_REPO, p["number"])
+        try:                                            # main merges in first (merge_main): find out before paying
+            git("merge-tree", "--write-tree", "origin/main", p["headRefOid"], cwd=clone(FACTORY_REPO))
+        except RuntimeError as e:
+            raise Stop(f"round {k}: main does not merge cleanly into {FACTORY_REPO}#{p['number']}'s branch "
+                       f"({str(e)[-200:]}): an operator merges it by hand first")
+        return "stack", p["headRefName"], p["number"], p["headRefOid"]
+    if not j:
+        raise Stop(f"round {k}: no earlier round of this request has a pull request (in this Mac's records)")
+    if (pr(FACTORY_REPO, j.get("pr")) or {}).get("state") != "MERGED":
+        raise Stop(f"round {k}: {FACTORY_REPO}#{j.get('pr')}, the last round's pull request, was closed without "
+                   "merging")
+    return "new", f"agent/{d}-r{k}", None, "origin/main"
+
+
+def reconcile_round(n, ap, a, job):
+    """round k > 1: 'done' if published, 'opened' if its push was made but not announced (a crash), else None"""
+    if job.get("phase") == "done":
+        return "done"
+    c, br = job.get("commit"), job.get("branch")
+    if c and br and c in job.get("pushed", []) and remote_sha(FACTORY_REPO, br) == c:
+        publish_round(n, ap, a, job)
+        return "opened"
+    return None
+
+
+def publish_round(n, ap, a, job):
+    """round k > 1, pushed: a new branch gets its pull request; a stacked round is announced on the open one"""
+    k, br = ap["round"], job.get("branch")
+    if job.get("mode") != "stack":
+        open_pr(n, ap, br, job.get("body"), job.get("verdict"), a, job=job)
+        return
+    num = job.get("pr")
+    fixes = sorted(labels_of(pr(FACTORY_REPO, num) or {}) & {f"fix-{i}" for i in range(1, FIX_TRIES + 1)})
+    if fixes:
+        label(FACTORY_REPO, "pr", num, a, remove=fixes)  # a new round: the fixer's tries start again
+    body = pr_body(job.get("body"), n, ap, job.get("verdict"))
+    say(FACTORY_REPO, "pr", num, f"## Round {k}\n\n" + body, a, mark=ROUND_BUILT_MARK.format(num, k))
+    edit = ["pr", "edit", str(num), "-R", FACTORY_REPO, "--body", postable(
+        f"*Round {k} of {FACTORY_REPO}#{n}; earlier rounds' accounts are in this pull request's comments.*\n\n" + body)]
+    if a.dry_run:                                       # the description is this round's: what a reader judges
+        print(f"  (dry run) gh pr edit {num} --body (round {k}'s account)")
+    else:
+        S.gh(*edit)
+    label(FACTORY_REPO, "issue", n, a, add=["agent-building"])
+    say(FACTORY_REPO, "issue", n, f"Round {k} is on {FACTORY_REPO}#{num} (branch `{br}`), stacked onto round "
+        f"{k - 1}'s commits.", a, mark=ROUND_BUILT_MARK.format(num, k))
+    job.set(phase="done")
+
+
+def cfg_version(mdir):
+    """module.cfg's version, or None"""
+    f = mdir / "module.cfg"
+    m = re.search(r"^\s*version\s*=\s*(.*?)\s*$", f.read_text(errors="replace"), re.M) if f.is_file() else None
+    return m[1] if m else None
 
 
 def trusted_head():
@@ -1209,7 +1492,7 @@ def operator_here():
     return pol, acting(pol)
 
 
-def make_plan(n, ap, a, job, recheck):
+def make_plan(n, ap, a, job, recheck, start=None, branch=None, g=None):
     """the planner's plan for this spec: run once (twice at most), kept in the job, posted on the request. None when
     it cannot run now (the day's ceiling) or its run failed (the next tick tries again)"""
     if job.get("plan") and job.get("plan_spec") == ap["sha"]:
@@ -1217,18 +1500,24 @@ def make_plan(n, ap, a, job, recheck):
     tries = job.get("plan_tries", 0) if job.get("plan_spec") in (None, ap["sha"]) else 0
     if tries >= PLAN_TRIES:
         raise Stop(f"the planner ran {PLAN_TRIES} times for this spec without a plan")
-    ok, why = budget_left("planner")
+    ok, why = budget_left("planner", g)
     if not ok:
         update_status(problem=why)
         print(f"  planner #{n}: {why}")
         return None
-    d = ap["dir"]
+    d, k = ap["dir"], ap.get("round", 1)
     job.set(spec=ap["sha"], dir=d, plan_spec=ap["sha"], plan_tries=tries + 1, phase="planning", request=n,
-            branch=f"agent/{d}", repo=FACTORY_REPO)
+            branch=branch or f"agent/{d}", repo=FACTORY_REPO, round=k)
     box = HOME / "sandbox" / f"plan-{d}"
-    export(clone(FACTORY_REPO), f"origin/{a.base}", box)
-    text, entry = agent("planner", fence("spec", ap["toml"]) + f"\nRequest: #{n}\nDirectory: modules/{d}/ (not there "
-                        "yet: the builder makes it)\n", box, f"issue-{n}", dock_tree(), recheck)
+    if k > 1 and start and not start.startswith("origin/"):
+        overlay(clone(FACTORY_REPO), start, d, box)     # a stacked round: main's rules, the PR's module
+    else:
+        export(clone(FACTORY_REPO), start or f"origin/{a.base}", box)
+    where = (f"\nRequest: #{n}, round {k}\nDirectory: modules/{d}/: the module as round {k - 1} left it, with round "
+             f"{k - 1}'s spec.toml and PLAN.md. Plan the changes that bring it to this spec: the spec is the whole "
+             "module after this round, not only what is new\n") if k > 1 else \
+        f"\nRequest: #{n}\nDirectory: modules/{d}/ (not there yet: the builder makes it)\n"
+    text, entry = agent("planner", fence("spec", ap["toml"]) + where, box, f"issue-{n}", dock_tree(), recheck)
     if entry["outcome"] == "held":
         job.set(phase="held")
         raise Stop(entry["why"])
@@ -1240,7 +1529,8 @@ def make_plan(n, ap, a, job, recheck):
         text = text[:MAX_PLAN] + f"\n\n[cut at {MAX_PLAN} characters]"
     job.set(plan=text, phase="planned")
     if not a.spec:
-        say(FACTORY_REPO, "issue", n, f"{text}\n\n---\n*The planner agent's plan for the approved spec "
+        say(FACTORY_REPO, "issue", n, f"{text}\n\n---\n*The planner agent's plan for the approved spec" +
+            (f" of round {k}" if k > 1 else "") + " "
             f"(`{ap['sha'][:16]}`); the builder follows it, from `modules/{d}/PLAN.md`. It needs no approval: the spec "
             "is the decision. To stop the build, add `needs-human`.*", a, mark=PLAN_MARK.format(ap["sha"][:16]))
     return text
@@ -1255,6 +1545,7 @@ def attempt_notes(box, k, entry):
 
 
 def do_builder(n, a):
+    g = None
     if a.spec:                                          # a local trial: never published
         if not a.dry_run:
             raise SystemExit("factory: --spec only with --dry-run")
@@ -1269,6 +1560,9 @@ def do_builder(n, a):
     else:
         res = authorized(authorize_build, n)
         if not res:
+            bad = bad_budget(n)
+            if bad:                                     # the operator's to correct, so said on the request
+                stop(FACTORY_REPO, "issue", n, a, bad[0], bad[1])
             return
         g, ap = res
 
@@ -1277,41 +1571,51 @@ def do_builder(n, a):
             if ap2["sha"] != ap["sha"]:
                 raise Denied("the approved spec changed since this build was planned")
             return g2
-    d, branch = ap["dir"], f"agent/{ap['dir']}"
-    job = Job(f"build-{n}" if not a.spec else f"trial-{d}")
+    d, k, branch = ap["dir"], ap.get("round", 1), f"agent/{ap['dir']}"
+    job = round_job(n, k) if not a.spec else Job(f"trial-{d}")
     try:
-        if not a.spec and reconcile_build(n, ap, a):
+        if not a.spec and (reconcile_build(n, ap, a) if k == 1 else reconcile_round(n, ap, a, job)):
             return
         if job.get("spec") and job.get("spec") != ap["sha"]:
             job.d = {}                                  # a new spec (approved again): its own attempts
-        wt = HOME / "wt" / f"build-{d}"
+        wt = HOME / "wt" / (f"build-{d}" if k == 1 else f"build-{d}-r{k}")
         resumable = job.get("phase") in ("committed", "verified") and job.get("commit") and wt.exists() and \
             git("rev-parse", "HEAD", cwd=wt, check=False).strip() == job.get("commit")
         if not resumable:
             if job.get("attempts", 0) >= BUILD_TRIES:
                 raise Stop(f"the builder ran {BUILD_TRIES} times for this spec without a result")
-            plan = make_plan(n, ap, a, job, recheck)
+            if k == 1:
+                mode, num, start = "first", None, f"origin/{a.base}"
+            else:                                       # before the planner: a round that cannot build costs nothing
+                mode, branch, num, start = round_base(n, ap)
+            plan = make_plan(n, ap, a, job, recheck, start, branch, g)
             if plan is None:
                 return
-            ok, why = budget_left("builder")
+            ok, why = budget_left("builder", g)
             if not ok:
                 update_status(problem=why)
                 print(f"  builder #{n}: {why}")
                 return
             job.set(spec=ap["sha"], dir=d, attempts=job.get("attempts", 0) + 1, phase="building", request=n,
-                    branch=branch, repo=FACTORY_REPO)
-            base = clone(FACTORY_REPO)
-            wt = worktree(FACTORY_REPO, f"build-{d}", f"origin/{a.base}", branch)
-            if (wt / "modules" / d).exists():
+                    branch=branch, repo=FACTORY_REPO, round=k, mode=mode, start=start, stack_pr=num)
+            clone(FACTORY_REPO)
+            wt = worktree(FACTORY_REPO, wt.name, start, branch if k == 1 else None)     # a later round: detached
+            if mode == "stack":
+                merge_main(wt, k)
+            if k == 1 and (wt / "modules" / d).exists():
                 raise Stop(f"modules/{d} exists on {a.base} already")
+            if k > 1 and not (wt / "modules" / d).is_dir():
+                raise Stop(f"round {k}: modules/{d} is not where round {k - 1} left it ({start})")
+            job.set(old_version=cfg_version(wt / "modules" / d) if mode == "new" else None)
             spec_text = spec_file(ap["toml"], ap["origin"])
-            (wt / "modules" / d).mkdir(parents=True)
+            (wt / "modules" / d).mkdir(parents=True, exist_ok=True)
             (wt / "modules" / d / "spec.toml").write_text(spec_text)
             (wt / "modules" / d / "PLAN.md").write_text(plan.rstrip() + "\n")
             git("add", f"modules/{d}/spec.toml", f"modules/{d}/PLAN.md", cwd=wt)
             trail = {"Factory-Request": f"{FACTORY_REPO}#{n}", "Factory-Spec": ap["sha"], "Factory-Role": "builder",
-                     "Factory-Attempt": str(job.get("attempts"))}
-            spec_sha = commit(wt, f"{d}: the approved spec and its plan", "", trail)
+                     "Factory-Attempt": str(job.get("attempts")), **({"Factory-Round": str(k)} if k > 1 else {})}
+            spec_sha = commit(wt, f"{d}: " + (f"round {k}: " if k > 1 else "") + "the approved spec and its plan", "",
+                              trail)
             dock = dock_tree()
             box = HOME / "sandbox" / f"build-{d}"
             before = export(wt, spec_sha, box)
@@ -1319,8 +1623,14 @@ def do_builder(n, a):
             earlier = job.get("notes")
             text, entry = agent("builder", fence("spec", ap["toml"]) + fence("plan", plan) +
                                 (fence("previous attempt", earlier) if earlier else "") +
-                                f"\nRequest: {FACTORY_REPO}#{n}\nDirectory: modules/{d}/ (spec.toml and PLAN.md are "
-                                "there, as the dispatcher wrote them: do not change either)\n", box,
+                                (f"\nRequest: {FACTORY_REPO}#{n}\nDirectory: modules/{d}/ (spec.toml and PLAN.md are "
+                                 "there, as the dispatcher wrote them: do not change either)\n" if k == 1 else
+                                 f"\nRequest: {FACTORY_REPO}#{n}, round {k}\nDirectory: modules/{d}/: the module as "
+                                 f"round {k - 1} left it, with this round's spec.toml and PLAN.md (as the dispatcher "
+                                 "wrote them: do not change either). Change the module to meet this spec, which is "
+                                 "the whole module after this round" +
+                                 (f"; round {k - 1} is merged, so raise `version` in module.cfg"
+                                  if mode == "new" else "") + "\n"), box,
                                 f"issue-{n}", dock, recheck, module=d)
             job.set(notes=attempt_notes(box, job.get("attempts"), entry))
             if entry["outcome"] == "held":
@@ -1337,26 +1647,33 @@ def do_builder(n, a):
                 raise Stop("the builder's work broke the factory's rules, so nothing was published:\n\n" +
                            "\n".join(f"- {b}" for b in bad[:20]))
             if not import_module(box, wt, d):
-                raise Stop("the builder left no module files")
+                raise Stop("the builder left no module files" if k == 1 else f"round {k}: the builder changed nothing")
+            if job.get("mode") == "new" and cfg_version(wt / "modules" / d) == job.get("old_version"):
+                raise Stop(f"round {k} changes a module that is in main, but module.cfg's version is still "
+                           f"{job.get('old_version')}: a released module's change needs a new version")
             title = next((ln.lstrip("# ").strip() for ln in text.splitlines() if ln.startswith("## ")),
-                         f"{d}: new module")
+                         f"{d}: " + ("new module" if k == 1 else f"round {k}"))
             c = commit(wt, title[:72], "Built by the builder agent; the pull request has its account.", trail)
             job.set(phase="committed", commit=c, body=text)
         if job.get("phase") != "verified":
             check_trusted(job)
             ok, report = S.verify(wt / "modules" / d, dock_tree("fm1-dock-verify"), HOME / "checks" / job.id)
             job.set(phase="verified", verdict="passes" if ok else "**fails** (see CI)", report=report[-4000:])
-        verdict = job.get("verdict")
+        verdict, branch = job.get("verdict"), job.get("branch") or branch
         print(f"  builder #{n}: check_module {verdict}")
         if a.dry_run or a.spec:
             print(f"  (dry run) git push origin {branch} (a new branch, no force); open the draft PR\n" +
                   "\n".join("    | " + ln for ln in pr_body(job.get("body"), n, ap, verdict).splitlines()))
             return
         head = git("rev-parse", "HEAD", cwd=wt).strip()
-        job.set(pushed=sorted(set(job.get("pushed", [])) | {head}))       # recorded before: what the factory pushed
-        git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt)      # a new branch: refused if it exists
+        job.set(pushed=sorted(set(job.get("pushed", [])) | {head}),     # recorded before: what the factory pushed
+                **({"pr": job.get("stack_pr")} if job.get("mode") == "stack" else {}))
+        git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt)  # never forced: a stacked round fast-forwards
         job.set(phase="pushed")
-        open_pr(n, ap, branch, job.get("body"), verdict, a)
+        if k == 1:
+            open_pr(n, ap, branch, job.get("body"), verdict, a)
+        else:
+            publish_round(n, ap, a, job)
     except Stop as e:
         if a.spec:
             print(f"  trial: {e}")
@@ -1377,7 +1694,8 @@ def find_fixer(st):
 
 
 def do_fixer(n, a):
-    if not authorized(authorize_pr, FACTORY_REPO, n, "fixer"):
+    g0 = authorized(authorize_pr, FACTORY_REPO, n, "fixer")
+    if not g0:
         return
     p = pr(FACTORY_REPO, n)
     sha0, branch = p["headRefOid"], p["headRefName"]
@@ -1387,7 +1705,8 @@ def do_fixer(n, a):
         if g["content"] != sha0:
             raise Denied(f"{FACTORY_REPO}#{n} moved from {sha0[:7]} to {g['content'][:7]}")
         return g
-    d = branch.split("/", 1)[1]
+    bj = job_for_pr(FACTORY_REPO, n)
+    d = (bj.get("dir") if bj else None) or branch.split("/", 1)[1]      # a later round's branch: agent/<dir>-r<k>
     job = Job(f"fix-{n}-{sha0[:12]}")
     if job.get("phase") == "pushed":
         return                                          # fixed already; CI runs on the new commit
@@ -1399,7 +1718,7 @@ def do_fixer(n, a):
         if not job.get("claimed"):
             if tries >= FIX_TRIES:
                 raise Stop(f"CI is still red after {FIX_TRIES} fixer runs")
-            ok, why = budget_left("fixer")
+            ok, why = budget_left("fixer", g0)
             if not ok:
                 update_status(problem=why)
                 print(f"  fixer #{n}: {why}")
@@ -1496,7 +1815,8 @@ def find_reviewer(st):
 
 def do_reviewer(item, a):
     repo, n = item
-    if not authorized(authorize_pr, repo, n, "reviewer"):
+    g0 = authorized(authorize_pr, repo, n, "reviewer")
+    if not g0:
         return
     p = pr(repo, n)
 
@@ -1511,7 +1831,7 @@ def do_reviewer(item, a):
     run = check_run(repo, p["headRefName"], sha0)
     if not run or run[1] != "success":
         return
-    ok, why = budget_left("reviewer")
+    ok, why = budget_left("reviewer", g0)
     if not ok:
         update_status(problem=why)
         return
@@ -1698,7 +2018,7 @@ def do_status(a):
     for k in ("last_tick", "since", "open_prs", "problem", "status_error"):
         print(f"  {k}: {st.get(k) or '–'}")
     print(f"  fresh until: {stamp(fresh) if fresh else '–'}")
-    print(f"  spent today: ${spent_today():.2f} of ${DAILY_USD:.2f}")
+    print(f"  spent today: ${spent_today():.2f} of ${daily_limit():.2f}")
     if st.get("open") and not loaded():
         print("  (open, but the launchd job is not loaded: run open again)")
 
@@ -1795,7 +2115,7 @@ def main(argv=None):
             print(f"{r['at']}  {r['role']:<8} {r['item']:<18} ${r.get('cost_usd') or 0:6.2f}  {r.get('turns') or 0:>3} "
                   f"turns  {r.get('outcome', '')}")
         print(f"{len(rows)} runs, ${sum(r.get('cost_usd') or 0 for r in rows):.2f}; today ${spent_today():.2f} of "
-              f"${DAILY_USD:.2f}")
+              f"${daily_limit():.2f}")
         return
     if a.cmd == "jobs":
         for f in sorted((HOME / "jobs").glob("*.json")):

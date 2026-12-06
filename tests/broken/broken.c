@@ -7,6 +7,8 @@
  * and against a spec (each directory's spec.toml, level 5 of the check):
  *   BUG_OCTAVE    every note an octave up                       ([[accept]] kind = "pitch")
  *   BUG_QUIET     the mix 24 dB down                            ([[accept]] kind = "level")
+ *   BUG_CARRY     24 dB down unless CC 7 is up: its spec sets CC 7 for one criterion and measures the level at the
+ *                 default panel in the next, so only a check that carries one criterion's CCs into the next passes it
  *   BUG_RAM       a 48 KiB echo buffer                          ([budgets] ram_kib)
  *   BUG_FLASH     a 48 KiB constant table                       ([budgets] flash_kib)
  *   BUG_SLOW      work wasted in every block                    ([budgets] cpu_worst_pct, in fm1-emu)
@@ -15,6 +17,9 @@
 #include "hb_module.h"
 
 static const hb_host_t *H;
+#ifdef BUG_CARRY
+static uint32_t loud;                               /* CC 7 at 64 or more: full level; the default panel: 24 dB down */
+#endif
 #define NV 4u
 static struct { uint32_t inc, ph; int32_t gate, amp; uint8_t note; } voice[NV];
 #ifdef BUG_NAN
@@ -54,6 +59,9 @@ static void render(int32_t *out, uint32_t n)
 #endif
 #ifdef BUG_QUIET
             s >>= 4;
+#endif
+#ifdef BUG_CARRY
+            if (!loud) s >>= 4;
 #endif
 #ifdef BUG_FLASH
             s += bloat[voice[v].note];
@@ -101,8 +109,12 @@ static void note(uint32_t ch, uint32_t key, uint32_t vel)
 
 static void cc(uint32_t ch, uint32_t num, uint32_t val)
 {
-    (void)ch; (void)val;
+    (void)ch;
+    (void)val;
     if (num == 123u) for (uint32_t v = 0; v < NV; v++) voice[v].gate = 0;    /* all notes off: right in every variant */
+#ifdef BUG_CARRY
+    if (num == 7u) loud = val >= 64u;
+#endif
 }
 static void ui(uint32_t ev, int32_t arg) { (void)ev; (void)arg; }
 static void draw(uint32_t full) { if (full) H->fill(0, HB_TOP, 240, 240 - HB_TOP, 0); }
