@@ -9,7 +9,7 @@ and playing it on an FM-1, before the merge.
 
 | Role | Starts when (and only if authorized) | Gets | Gives back |
 | --- | --- | --- | --- |
-| [triage](triage.md) | an operator labelled an issue here `module-request`, and it has no spec; or, for the next round, labelled it `next-round` | the issue, and comments up to the label (later ones: operators' only); for a round, the last spec, the comments since and the module as it stands | a draft spec, which the dispatcher posts |
+| [triage](triage.md) | an operator labelled an issue here `module-request`, and it has no spec; or, for the next round, labelled it `next-round` | the issue, and comments up to the label (later ones: operators' only); for a round, the last spec, the comments since and the module as it stands | questions (at most three a run, until answered) or a draft spec; the dispatcher posts them |
 | [planner](planner.md) | as the builder, just before it: once per approved spec | the approved spec; reads the rules, the contract and the base module | a plan, which the dispatcher commits as `modules/<dir>/PLAN.md` and posts on the request |
 | [builder](builder.md) | an operator added `agent-ready` after the operator's spec comment was last edited | the approved spec, the plan, and a failed earlier attempt's notes | files in `modules/<dir>/`, and the PR's account |
 | [fixer](fixer.md) | the check is red on a factory job's PR, at a commit the factory pushed (twice per PR at most) | the failing lines, the spec, operators' comments | files in `modules/<dir>/`, and a comment |
@@ -33,6 +33,8 @@ job_budget_usd = 45                             # a round's plan, builds, fixes 
 max_round_usd = 150                             # a spec's [budget] usd at most                  [job_budget_usd]
 max_run_usd = 50                                # a spec's [budget] <role>_run at most           [25: the builder's cap]
 daily_usd = 60                                  # the day's ceiling, over $FACTORY_DAILY_USD     [$FACTORY_DAILY_USD, 40]
+clarify_usd = 6                                 # one clarification session's triage runs, all together   [6]
+clarify_rounds = 4                              # its triage runs at most, retries included (1-10)        [4]
 ```
 
 **A round's budget is in its spec.** An approved spec may have a `[budget]` (triage proposes one; the operator edits
@@ -58,7 +60,7 @@ says so. Any error while checking (GitHub down, a field missing) is a denial too
 
 | Role | Authorized by | Void when |
 | --- | --- | --- |
-| triage | `module-request`, last added by an operator | the label is removed or last added by someone else; the issue edited by a non-operator since |
+| triage | `module-request`, last added by an operator (one clarification session, `clarify_usd` and `clarify_rounds`) | the label is removed or last added by someone else; the issue edited by a non-operator since |
 | triage, next round | `next-round`, last added by an operator | as triage |
 | builder | `agent-ready`, last added by an operator after the operator's spec comment was last edited | the same, or the spec edited since; the round's budget is spent; the spec's `[budget]` over the allowlist's limits |
 | fixer | the factory's own job: its PR's head is a commit the dispatcher pushed, and the build's approval still holds | any other commit on the branch; `agent-ready` removed; `needs-human`; the round's budget is spent. Never a fork, never a PR without a job on this Mac |
@@ -132,6 +134,62 @@ Enforced by the dispatcher, not only asked for in the prompts:
 - **The check that decides is the dispatcher's**, from this checkout, on that commit, with a fresh fm1-dock tree;
   then CI's on GitHub. A module's own code runs only inside the harness's Docker container (no network; the trees
   read-only; only the output directory writable) or inside fm1-emu.
+
+## Clarification: from a vague request to a spec
+
+A request may be one line ("I want a new bass synth module"). Triage then asks before it drafts, on the issue, and
+the spec it drafts in the end already holds the answers: the builder never reads the conversation.
+
+1. **An operator adds `module-request`.** That one label authorizes the whole session: its triage runs share the
+   allowlist's `clarify_usd` and stop after `clarify_rounds` runs (retries count); the last run must return a spec,
+   with defaults for what is still open. Adding the label again starts a new session.
+2. **Triage asks at most three questions** (each with an id, why it matters, choices with their consequence and a
+   recommended default), posted once, marked `<!-- factory:questions triage-N round=k -->`; the issue gets
+   `awaiting-input`. A request that is clear enough gets its spec at once.
+3. **Answers.** One line per question, beginning with its id: `sound: B`, `priority: CPU, it shares the FM-1`. A line
+   `defaults` takes the recommended answer for the rest. Answers count from the operators, and from the logins an
+   operator names in an unedited comment `factory: answerers @alice` (named, never pinged). An answerer gives
+   design answers only: approval, budgets and the answerers stay the operators'. Other comments are not read as
+   answers; an edited answer counts as edited.
+4. **Nothing runs while it waits.** The dispatcher reads the comments itself each tick (no agent, no money) and
+   starts triage again only when every open question has an authorized answer it has not used. The status page
+   lists each waiting question and who answers it.
+5. **The spec** comes as before, with what was decided, the proposed defaults and the checks left to a person.
+   `awaiting-input` comes off, `triaged` on. **Answering never starts a build:** an operator still adds
+   `agent-ready`, bound to the spec as it stands (an edit after it needs it again).
+
+The job's state is in `~/.fm1-factory/jobs/triage-N.json` (`clarifying`, `awaiting-input`, `posting`,
+`awaiting-approval`), with every question and answer; a crash after a run posts its result without running again.
+
+**During production.** The planner, the builder and the fixer may also stop to ask, for an ambiguity or a
+contradiction that changes what is built or how it is checked (never to widen a test or the scope). The job pauses
+(phase `awaiting-input`), the questions go on the request (the fixer's on its pull request), and the builder's work so
+far is kept for its next run; a question is not a failed attempt, and a job asks twice at most, then `needs-human`.
+A question marked as changing the spec waits after its answer too, until an operator has put the answer into the spec
+and added `agent-ready` again.
+
+An example (MOCKED: `python3 tests/factory/demo_clarify.py` plays it with fake agents and a fake GitHub):
+
+> **joakimeriksson** (opens #21, labels it `module-request`): I want a new bass synth module.
+>
+> **factory**: Before drafting the spec, the factory needs a few answers (round 1).
+> **`type`**: A synth played from the keys, or a sequenced bass line? A: played, B: sequenced. *Recommended:* A
+> **`sound`**: Which bass? A: a 303-like squelch (filter, accent), B: a deep sub (sine and a little drive), C: a
+> Moog-like fat line (two saws, a ladder filter). *Recommended:* A
+> **`priority`**: CPU or richness? A: CPU (one voice, about 15 %), B: richness (two oscillators, about 30 %).
+>
+> **joakimeriksson**: `factory: answerers @alice`
+>
+> **alice**: type: A · sound: C, but darker · priority: B
+>
+> **factory**: (round 2) **`glide`**: Glide between held notes? A: always, B: only legato, C: none. *Recommended:* B
+>
+> **alice**: defaults
+>
+> **factory**: *Draft spec: BASS1*, with "Decided in the conversation", "Proposed defaults" and "Remaining human
+> checks".
+>
+> **joakimeriksson** (adds `agent-ready`): the planner and the builder start.
 
 ## Rounds: improving a module on the same request
 

@@ -291,8 +291,9 @@ class World:
             if path.endswith("/comments"):
                 n = int(path.split("/")[-2])
                 r = "/".join(path.split("/")[1:3])
+                item = self.issues[r].get(n) or self.prs[r][n]          # GitHub serves a PR's comments here too
                 return out([{k: c[k] for k in ("id", "user", "body", "created_at", "updated_at")}
-                            for c in self.issues[r][n]["comments"]])
+                            for c in item["comments"]])
             if path.endswith("/events"):
                 n = int(path.split("/")[-2])
                 r = "/".join(path.split("/")[1:3])
