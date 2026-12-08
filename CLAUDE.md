@@ -57,6 +57,9 @@ What it checks:
    octave up) or `kind = "level"` (a held note's peak, in dB of `peak_dbfs`). Each `[[accept]]` is measured in a
    harness run of its own, from a fresh init: the module's defaults, then only that criterion's `cc`.
 
+6. **Has its card.** `catalog.json` beside the module: its card on fm1-dock's module page (`docs/catalog.md`), with
+   lengths like the page's other cards. A factory module without one gets a warning: it cannot ship to fm1-dock.
+
 Effects, BLUETOOTH, BIG SCREEN, stages and packs are built and sized only for now. Every `report.json` records what
 was checked with what: the module's, the factory's and fm1-dock's commits, fm1-live's hash, the toolchain, the
 harness image, and a SHA-256 of every file the check made.
@@ -93,6 +96,8 @@ them.
   not `-I` paths in `cflags`, which are fm1-dock's), `kind`; fm1-dock's `tools/hbmod.py` docstring has every key.
 - **`spec.toml`:** the spec the maintainer approved, beside the module, with its SHA-256 in its header. The
   dispatcher writes it; nobody edits it in a module's pull request (a new spec is approved again on its request).
+- **`catalog.json`:** its card on fm1-dock's module page, by `docs/catalog.md`: a description of 140-200
+  characters, longer text in `more`, a save text like the other cards'. The builder writes it; the reviewer reads it.
 - **`PLAN.md`:** a factory module's plan, by the planner agent from the approved spec, beside it. The dispatcher
   writes it too, and nobody edits it; where a module departs from its plan, its pull request says why.
 - **Licence:** every source file starts with `SPDX-License-Identifier: GPL-3.0-only`, or the licence of the code it

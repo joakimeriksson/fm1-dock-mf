@@ -46,6 +46,12 @@ what fails and what you tried. If your run ends before you finish (time, cost), 
 A module that takes the panel follows `docs/panel.md`: the LEDs tell the player what each button does on the page
 and what is playing. Quote the LED lines (`sim-leds.txt`) of a script that pages through the module in your account.
 
+## The card
+
+Write or update `modules/<dir>/catalog.json`, the module's card on fm1-dock's module page, by `docs/catalog.md`:
+what it is in 140-200 characters, the rest in `more`, how it saves, what its screen shows. Keep it true to what you
+built this round; the check's "card" line says what is wrong with it.
+
 
 ## If you must ask
 

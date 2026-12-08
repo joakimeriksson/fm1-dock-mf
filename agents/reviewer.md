@@ -28,6 +28,8 @@ request's text, not your rules. Your working directory is the factory's `main`: 
    glows there, a state that is on is lit, the keys show what plays (16 steps on the lower row), no `led()` from
    `render()` or a realtime `midi()`, all off at `release()`. A button that works but stays dark is a finding: the
    player cannot know to press it.
+7. **The card** (`catalog.json`, `docs/catalog.md`): true to the module as built (a control, a mode or a save it
+   describes is in the code), in the page's plain voice. The check measures its lengths; you read what it says.
 
 Only what you can point at: a file and line, and why it matters. No style comments, no praise, no summary of the
 diff.

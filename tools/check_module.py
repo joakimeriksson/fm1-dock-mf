@@ -37,6 +37,9 @@ Exit 1 if any module fails a check. The checks:
                        within db of peak_dbfs), in a harness run of its own. config/sessions.json applies to fm1-dock's
                        own modules only. report.json records provenance (commits, fm1-live, toolchain, harness) and a
                        SHA-256 of every file the check made.
+  6. its card         with modules/NAME/catalog.json: the card fm1-dock's module page shows when the module ships
+                       there (docs/catalog.md): its fields, and lengths like the page's other cards'. A factory module
+                       without one gets a warning: it cannot ship to fm1-dock.
   Effects, BLUETOOTH, BIG SCREEN, stages and packs are built and sized only for now.
 
 The CPU gate is on the emulator's count. The real FM-1 costs 1.5-2x that (orrery, esq), so CPU_GATE = 50 %
@@ -235,8 +238,83 @@ def check_module(name, out_root, emu=True, baseline=None, dock=False):
         check_emu(mdir, h["name"], out, rep, session, base)
     if spec is not None:
         check_acceptance(mdir, out, rep, spec, session, size)
+    if mdir.parent == FACTORY / "modules" or (mdir / "catalog.json").exists():
+        check_catalog(mdir, rep, h["name"])
     rep.save()
     return rep.d
+
+
+# ---- 6. the card on fm1-dock's module page (modules/NAME/catalog.json; docs/catalog.md)
+
+CARD_KEYS = {"title", "module", "by", "author_url", "original", "license", "voices", "description", "more", "save",
+             "imports", "songs", "tags", "kind", "accent", "alt", "links"}
+CARD_NEEDS = ("title", "module", "by", "license", "voices", "description", "tags", "kind", "accent", "alt")
+CARD_KINDS = ("analog", "digital", "keys", "ambient", "effect", "utility", "play")
+# lengths in characters, from the page: fm1-dock's 45 cards (docs/modules/modules.json, v1.1.1) have descriptions of
+# 117-193 (median 160) and save texts of median 106; the maintainer's rule: a description of 140-200, longer text in
+# `more`, save and import texts as long as the other cards', so that no card is much taller than its neighbours
+CARD_LEN = {"title": (2, 14), "voices": (1, 90), "description": (140, 200), "more": (30, 600), "save": (60, 200),
+            "songs": (20, 350), "alt": (15, 180), "by": (2, 60), "license": (3, 160)}
+CARD_FILLED = ("file", "version", "size_kib", "screenshot", "source", "untested", "hub")   # the ship step's
+
+
+def card_problems(d, name):
+    """what is wrong with a module's card d (catalog.json, parsed) for the module the host calls name: [] if nothing"""
+    if not isinstance(d, dict):
+        return ["catalog.json must be one JSON object"]
+    bad = [f"{k}: not a card field" + (" (the ship step writes it)" if k in CARD_FILLED else "") for k in d
+           if k not in CARD_KEYS]
+    bad += [f"{k}: missing" for k in CARD_NEEDS if not d.get(k)]
+    for k, (lo, hi) in CARD_LEN.items():
+        v = d.get(k)
+        if v is None:
+            continue
+        if not isinstance(v, str) or "\n" in v:
+            bad.append(f"{k}: one line of text")
+        elif not lo <= len(v.strip()) <= hi:
+            bad.append(f"{k}: {len(v.strip())} characters, the page's cards have {lo}-{hi}" +
+                       ("; put the rest in `more`" if k == "description" and len(v) > hi else ""))
+    if d.get("module") and d["module"] != name:
+        bad.append(f"module: {d['module']!r}, but the module calls itself {name!r} (module.cfg's name)")
+    t = d.get("tags")
+    if t is not None and (not isinstance(t, list) or not 1 <= len(t) <= 6 or
+                          not all(isinstance(x, str) and re.fullmatch(r"[a-z0-9][a-z0-9 -]{0,23}", x) for x in t)):
+        bad.append("tags: 1 to 6 lowercase words, as the page's other cards have")
+    if d.get("kind") and d["kind"] not in CARD_KINDS:
+        bad.append(f"kind: one of {', '.join(CARD_KINDS)}")
+    if d.get("accent") and not (isinstance(d["accent"], str) and re.fullmatch(r"#[0-9a-fA-F]{6}", d["accent"])):
+        bad.append("accent: a colour as #rrggbb")
+    for k in ("author_url", "original"):
+        if d.get(k) and not (isinstance(d[k], str) and d[k].startswith("https://")):
+            bad.append(f"{k}: an https:// link")
+    links = d.get("links")
+    if links is not None and (not isinstance(links, list) or not all(
+            isinstance(x, dict) and isinstance(x.get("label"), str) and str(x.get("url", "")).startswith("https://")
+            for x in links)):
+        bad.append("links: a list of {label, url} with https:// links")
+    im = d.get("imports")
+    if im is not None:
+        if not isinstance(im, dict) or not all(isinstance(im.get(k), str) and im[k] for k in
+                                               ("label", "accept", "what")):
+            bad.append("imports: {label, accept, what[, warn]}")
+        elif not 40 <= len(im["what"]) <= 200 or len(im.get("warn") or "") > 200:
+            bad.append("imports: `what` of 40-200 characters, `warn` at most 200, like the page's other imports")
+    return bad
+
+
+def check_catalog(mdir, rep, name):
+    f = mdir / "catalog.json"
+    if not f.exists():
+        rep.check("card", False, "no catalog.json: the module cannot ship to fm1-dock (docs/catalog.md)", warn=True)
+        return
+    try:
+        d = json.loads(f.read_text())
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        rep.check("card", False, f"catalog.json does not parse: {e}")
+        return
+    bad = card_problems(d, name)
+    rep.check("card", not bad, "; ".join(bad) if bad else
+              f"catalog.json: fm1-dock's card, a description of {len(d['description'].strip())} characters")
 
 
 # ---- 5. what the approved spec asks for (modules/NAME/spec.toml): [budgets] and [[accept]]

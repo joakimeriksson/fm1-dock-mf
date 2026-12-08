@@ -31,6 +31,8 @@ step. Say which of the previous round's `[[accept]]` checks and budgets the chan
 4. If the module takes the panel, plan its LEDs page by page, as `docs/panel.md` says: which buttons glow, which
    are lit and when, what the keys show (16 steps on the lower row), and a harness script whose `sim-leds.txt`
    shows it.
+   Plan the card too (`catalog.json`, `docs/catalog.md`): its description's one point, and what changes in it this
+   round.
 5. Order the work so that the check can run early: a module that builds and sounds first, then each feature, the
    check after each step.
 
