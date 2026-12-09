@@ -12,8 +12,8 @@ and playing it on an FM-1, before the merge.
 | [triage](triage.md) | an operator labelled an issue here `module-request`, and it has no spec; or, for the next round, labelled it `next-round` | the issue, and comments up to the label (later ones: operators' only); for a round, the last spec, the comments since and the module as it stands | questions (at most three a run, until answered) or a draft spec; the dispatcher posts them |
 | [planner](planner.md) | as the builder, just before it: once per approved spec | the approved spec; reads the rules, the contract and the base module | a plan, which the dispatcher commits as `modules/<dir>/PLAN.md` and posts on the request |
 | [builder](builder.md) | an operator added `agent-ready` after the operator's spec comment was last edited | the approved spec, the plan, and a failed earlier attempt's notes | files in `modules/<dir>/`, and the PR's account |
-| [fixer](fixer.md) | the check is red on a factory job's PR, at a commit the factory pushed (twice per PR at most) | the failing lines, the spec, operators' comments | files in `modules/<dir>/`, and a comment |
-| [reviewer](reviewer.md) | the check is green on a factory job's PR at the factory's commit, or an operator authorized that exact commit | that commit's tree, diff and spec | a review, which the dispatcher posts |
+| [fixer](fixer.md) | the check is red on a factory job's PR, at a commit the factory pushed (twice per PR at most); or its review has must-fix or should-fix findings or questions (the review round: once per PR) | the failing lines, or the review's findings and the answers; the spec, operators' comments | files in `modules/<dir>/`, and a comment |
+| [reviewer](reviewer.md) | the check is green on a factory job's PR at the factory's commit, or an operator authorized that exact commit | that commit's tree, diff and spec; it may run the factory's own check and harness on that tree | its findings as JSON; the dispatcher writes and posts the review |
 
 ## Authorization: deny by default
 
@@ -216,6 +216,31 @@ you want, then add `next-round` (an operator's label, like the others):
    is `build-<n>-r<k>` (round 1's stays `build-<n>`). A round's budget is its own: round 1's spending does not count
    against round 2's.
 
+## The review round: findings become one fixer run
+
+The reviewer measures before it judges: it may run the factory's own `check_module.py` and `hbsim.py` (this
+checkout's copies, by their full paths) on the pull request's tree, and the PR's own `sim/` scripts with them. It
+edits nothing. It gives back JSON, `{"checked": ..., "findings": [{"id", "where", "severity", "text"}]}`, severity
+`must_fix`, `should_fix` or `question` (a question also with its `why`, `choices` and `default`, as triage's); the
+dispatcher writes the posted review from it, with its verdict (no findings, findings to fix, or the maintainer's
+decision). A review in plain Markdown is posted as it is and starts nothing; JSON that is not a review is not posted
+(the status shows why).
+
+On a factory job's own pull request, a review with a must fix, a should fix or a question starts **the review
+round**, once per pull request (the label `review-fix`, added before anything is asked or run):
+
+1. The review's questions (the first three) are asked on the pull request, as clarification questions: answers from
+   operators and named answerers only, `defaults` takes the recommended ones, `awaiting-input` on the request. No
+   agent runs while one is open; an answer that changes the spec waits for `agent-ready` again.
+2. Then one fixer run gets the must-fix and should-fix findings and the answers (between `<review>` and `<answers>`
+   tags), under the round's approval and budget like any fixer run: the review starts it, it never authorizes it.
+3. Its change is committed, checked again here and pushed as the CI fixer's is. CI runs, and the reviewer reviews
+   the new commit; that review is posted, and starts nothing more: "the review round is used".
+
+A fixer that changes nothing (the findings are wrong, or the answers asked for nothing) says why, without
+`needs-human`. If the pull request moves while the questions wait, the round ends; if no fixer ran in it, the
+`review-fix` label goes and the new commit's review may start it. CI's fixer keeps its own two tries.
+
 ## Jobs that survive a crash
 
 - **Approval is bound to a spec.** The builder takes the TOML of the latest spec comment by an operator, and only
@@ -238,7 +263,7 @@ you want, then add `next-round` (an operator's label, like the others):
 - **Bound to commits.** The fixer, the reviewer and `accept` act on a pull request's exact head, and only after the
   check ran on that commit; a review names its commit, and a new commit is reviewed again.
 - **Attempts are counted before a run:** the builder's in its job file (at most 2 for a spec), the fixer's by adding
-  `fix-1` / `fix-2` before the agent starts. A crash still counts.
+  `fix-1` / `fix-2` before the agent starts, the review round's by `review-fix`. A crash still counts.
 
 ## Running it
 
@@ -265,7 +290,7 @@ heartbeat from a running agent, for 30 minutes: the Mac is asleep or offline). A
 that raised, the day's ceiling) is shown beside it. `status.json` is written atomically under a lock; posting the
 issue may fail without stopping any work (the error is kept in `status.json`).
 
-**Limits.** Each run: a time limit (`TIMEOUT_S`: triage 15 min, planner 15, reviewer 20, fixer 45, builder 90; the agent is
+**Limits.** Each run: a time limit (`TIMEOUT_S`: triage 15 min, planner 15, reviewer 45 (it runs the check), fixer 45, builder 90; the agent is
 killed with its whole process group) and a cost cap (`BUDGET_USD`, or the approved spec's `[budget]`). Each day:
 the allowlist's `daily_usd`, else `FACTORY_DAILY_USD` (default $40). A
 run starts only if its cap still fits under what was spent or reserved today (a run that started without reporting
