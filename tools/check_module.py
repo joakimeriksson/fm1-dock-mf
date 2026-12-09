@@ -34,7 +34,8 @@ Exit 1 if any module fails a check. The checks:
                        block may overrun; the worst block must stay under CPU_GATE % of the emulator's budget.
   5. its spec        with modules/NAME/spec.toml: its [budgets] (RAM, .dock size, worst block in fm1-emu) and each
                        [[accept]] (kind pitch: a held note's fundamental within cents of hz; kind level: its peak
-                       within db of peak_dbfs), in a harness run of its own. config/sessions.json applies to fm1-dock's
+                       within db of peak_dbfs; kind measure: the spec's own harness script, and one of MEASURES in one
+                       of its phases, against want and tol, or min and max), each in a harness run of its own. config/sessions.json applies to fm1-dock's
                        own modules only. report.json records provenance (commits, fm1-live, toolchain, harness) and a
                        SHA-256 of every file the check made.
   6. its card         with modules/NAME/catalog.json: the card fm1-dock's module page shows when the module ships
@@ -320,7 +321,19 @@ def check_catalog(mdir, rep, name):
 # ---- 5. what the approved spec asks for (modules/NAME/spec.toml): [budgets] and [[accept]]
 
 HB_RATE = 24e6 / 544                # the FM-1's sample rate: what a module renders for (the WAV header says 44100)
-ACCEPT_KINDS = ("pitch", "level")
+ACCEPT_KINDS = ("pitch", "level", "measure")
+NOTE_KINDS = ("pitch", "level")         # a held note, in a script the check writes
+# kind = "measure": the spec's own harness script (in the spec: approved with it, so the module's author cannot weaken
+# the test), run from a fresh init, and one of these numbers measured in one of its phases, by the check alone:
+MEASURES = {
+    "peak_dbfs": "dBFS", "rms_dbfs": "dBFS",                   # the phase's peak, its AC rms
+    "onset_count": "onsets", "onset_interval_ms": "ms",        # notes starting in the phase; their mean spacing
+    "onset_jitter_ms": "ms",                                    # the worst spacing's distance from that mean
+    "quiet_after_ms": "ms",                                     # from the phase's start until it stays quiet
+    "led_state": "", "leds_lit": "LEDs",                        # led's state at the phase's end; how many are on then
+    "led_after_ms": "ms",                                       # from the phase's start to led's first change to state
+}
+LED_MEASURES = ("led_state", "led_after_ms")
 
 
 def read_spec(mdir, rep):
@@ -336,6 +349,10 @@ def read_spec(mdir, rep):
     bad = [a for a in spec.get("accept", []) if a.get("kind") not in ACCEPT_KINDS]
     if bad:
         rep.check("spec", False, f"[[accept]] kind {bad[0].get('kind')!r} is not one of {', '.join(ACCEPT_KINDS)}")
+    for i, a in enumerate(spec.get("accept", [])):
+        why = measure_problem(a) if a.get("kind") == "measure" else None
+        if why:
+            rep.check("spec", False, f"[[accept]] {i + 1} ({a.get('what') or 'measure'}): {why}")
     rep.d["spec"] = {"file": str(shown(f)), "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
     return spec
 
@@ -358,7 +375,9 @@ def check_acceptance(mdir, out, rep, spec, session, size):
         else:
             rep.check("accept: CPU budget", False, "not measured (no fm1-emu run: --no-emu, or not a synth)",
                       warn=True)
-    items = [a for a in spec.get("accept", []) if a.get("kind") in ACCEPT_KINDS]
+    check_measures(mdir, out, rep, [a for a in spec.get("accept", []) if a.get("kind") == "measure" and
+                                    not measure_problem(a)], session)
+    items = [a for a in spec.get("accept", []) if a.get("kind") in NOTE_KINDS]
     if not items:
         return
     # each criterion in a harness run of its own: a fresh init, the module's defaults, then only its own CCs (one
@@ -399,6 +418,165 @@ def check_acceptance(mdir, out, rep, spec, session, size):
             want, tol = float(a["peak_dbfs"]), float(a.get("db", 3))
             rep.check(f"accept: {what}", abs(p - want) <= tol, f"peak {p:.1f} dBFS, the spec's {want:+.1f} ±{tol} dB",
                       peak_dbfs=round(p, 2))
+
+
+def measure_problem(a):
+    """why a kind = "measure" criterion cannot be measured as written, or None"""
+    if not isinstance(a.get("script"), str) or not a["script"].strip():
+        return "script: the harness script itself, in the spec (sdk/host/hb_host_sim.c lists its commands)"
+    if not isinstance(a.get("phase"), str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,31}", a["phase"]):
+        return "phase: the name of one of the script's phases"
+    if not re.search(rf"^\s*\d+\s+phase\s+{re.escape(a['phase'])}\s*$", a["script"], re.M):
+        return f"its script has no phase {a['phase']}"
+    if a.get("measure") not in MEASURES:
+        return f"measure: one of {', '.join(MEASURES)}"
+    led = a.get("led")
+    if a["measure"] in LED_MEASURES and not (isinstance(led, str) and re.fullmatch(r"[A-Z0-9_]{1,12}", led)):
+        return "led: the LED's name as the harness writes it (PLAY, K7, X14 ...)"
+    def num(k):
+        return isinstance(a.get(k), (int, float)) and not isinstance(a.get(k), bool)
+    if not ((num("want") and num("tol") and a["tol"] >= 0) or num("min") or num("max")):
+        return "want and tol, or min, or max (numbers)"
+    if "state" in a and a["state"] not in (0, 1, 2):
+        return "state: 0, 1 or 2"
+    return None
+
+
+def check_measures(mdir, out, rep, items, session):
+    """each kind = "measure" criterion: its script in a harness run from a fresh init (criteria with the same script
+    share one), then its number from that run's sound (sim.wav) or LED log (sim-leds.txt), in its phase"""
+    runs = {}
+    for i, a in enumerate(items):
+        what = a.get("what") or f"{a['measure']} in {a['phase']}"
+        text = a["script"].strip() + "\n"
+        if text not in runs:
+            d = out / "accept" / f"m{len(runs) + 1}"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "script.txt").write_text('# a [[accept]] kind = "measure" script, from the spec '
+                                          f"(tools/check_module.py writes this)\n{text}")
+            runs[text] = hbsim.run(mdir, d / "script.txt", out=d, packs=session.get("packs", ()))
+        r = runs[text]
+        if not (r["ran"] and r["rc"] == 0):
+            rep.check(f"accept: {what}", False, f"its script did not run (see {r['log']})")
+            continue
+        try:
+            v, how = measure(a, r)
+        except ValueError as e:
+            rep.check(f"accept: {what}", False, str(e))
+            continue
+        unit = MEASURES[a["measure"]]
+        if a.get("want") is not None and a.get("tol") is not None:
+            ok = v is not None and abs(v - a["want"]) <= a["tol"]
+            rule = f"the spec's {float(a['want']):.1f} ±{a['tol']}"
+        else:
+            lim = {k: a[k] for k in ("min", "max") if a.get(k) is not None}
+            ok = v is not None and v >= lim.get("min", -math.inf) and v <= lim.get("max", math.inf)
+            rule = "the spec's " + " and ".join(f"{k} {x}" for k, x in lim.items())
+        shown_v = "none" if v is None else f"{v:.2f}".rstrip("0").rstrip(".") + (f" {unit}" if unit else "")
+        rep.check(f"accept: {what}", ok, f"{a['measure']} {shown_v} in phase {a['phase']}, {rule}" +
+                  (f" ({how})" if how else ""), measured=v, measure=a["measure"])
+
+
+ONSET_HI, ONSET_LO = 10 ** (-12 / 20), 10 ** (-18 / 20)     # of the phase's peak: up through -12 dB from under -18 dB
+HOP = 128                                                   # frames
+QUIET_WIN = 2048                                            # frames of AC rms for quiet_after_ms
+
+
+def phase_window(r, name):
+    """(start, end) in the harness's ms of the run's first phase named name; ValueError if it has none"""
+    ph = next((p for p in (r.get("stats") or {}).get("phases", []) if p["name"] == name), None)
+    if not ph:
+        raise ValueError(f"the run has no phase {name} (an empty phase is not kept)")
+    return ph["start_ms"], ph["end_ms"]
+
+
+def measure(a, r):
+    """(the number, a note on how it was measured) of criterion a in harness run r. Times in the sound are the
+    module's (its frames at 24 MHz / 544, as on the FM-1); times in the LED log are the harness's ms"""
+    t0, t1 = phase_window(r, a["phase"])
+    m = a["measure"]
+    if m in ("led_state", "leds_lit", "led_after_ms"):
+        return led_measure(a, r["wav"].parent / "sim-leds.txt", t0, t1)
+    w = wave.open(str(r["wav"]))
+    raw = w.readframes(w.getnframes())
+    x = struct.unpack(f"<{len(raw) // 2}h", raw)[::2]
+    f0, f1 = int(t0 * 44.1), min(int(t1 * 44.1), len(x))      # the harness counts 44 100 frames a script second
+    seg = x[f0:f1]
+    if len(seg) < HOP:
+        raise ValueError(f"phase {a['phase']} is too short to measure ({len(seg)} frames)")
+    if m == "peak_dbfs":
+        return dbfs(max(abs(v) for v in seg)), ""
+    if m == "rms_dbfs":
+        mean = sum(seg) / len(seg)
+        return dbfs(math.sqrt(sum((v - mean) ** 2 for v in seg) / len(seg))), ""
+    if m == "quiet_after_ms":
+        return quiet_after(seg), f"AC rms over {QUIET_WIN} frames under {QUIET_DBFS:.0f} dBFS to the phase's end"
+    ons = onsets(seg)
+    if m == "onset_count":
+        return float(len(ons)), ""
+    if len(ons) < 3:
+        raise ValueError(f"{len(ons)} onsets in phase {a['phase']}: at least 3 are needed to measure their spacing")
+    gaps = [(b - c) * 1000 / HB_RATE for c, b in zip(ons, ons[1:])]
+    mean = (ons[-1] - ons[0]) * 1000 / HB_RATE / (len(ons) - 1)
+    if m == "onset_interval_ms":
+        return mean, f"{len(ons)} onsets, the mean of {len(gaps)} gaps"
+    return max(abs(g - mean) for g in gaps), f"{len(ons)} onsets, mean gap {mean:.2f} ms"
+
+
+def onsets(seg):
+    """frames in seg where a note starts: the level (the largest |sample| of two hops) rises through ONSET_HI of the
+    phase's peak after it was under ONSET_LO; each at its first sample at or above that. A sample reaches it at a
+    crest of the waveform, so an onset is good to about one period of its note (a C2's is 15 ms, an A5's 1.1 ms):
+    onset_interval_ms, the mean of N - 1 gaps, to a period / (N - 1); onset_jitter_ms to a period. Time steps with a
+    high note or a click where the jitter matters"""
+    peak = max((abs(v) for v in seg), default=0) or 1
+    hi, lo = peak * ONSET_HI, peak * ONSET_LO
+    out, armed = [], True
+    for h in range(0, len(seg) - HOP + 1, HOP):
+        lvl = max(abs(v) for v in seg[max(0, h - HOP):h + HOP])
+        if armed and lvl >= hi:
+            i = next((j for j in range(max(0, h - HOP), h + HOP) if abs(seg[j]) >= hi), h)
+            if not out or i > out[-1]:
+                out.append(i)
+            armed = False
+        elif not armed and lvl < lo:
+            armed = True
+    return out
+
+
+def quiet_after(seg):
+    """ms (module time) from the segment's start until its AC rms stays under QUIET_DBFS; None if it never does"""
+    last = None
+    starts = list(range(0, max(1, len(seg) - QUIET_WIN + 1), HOP)) + [max(0, len(seg) - QUIET_WIN)]   # to the end
+    for h in starts:
+        w = seg[h:h + QUIET_WIN]
+        mean = sum(w) / len(w)
+        if dbfs(math.sqrt(sum((v - mean) ** 2 for v in w) / len(w))) > QUIET_DBFS:
+            last = h + len(w)
+    if last is None:
+        return 0.0
+    return None if last >= len(seg) else last * 1000 / HB_RATE
+
+
+def led_measure(a, path, t0, t1):
+    """led_state, leds_lit or led_after_ms from the harness's LED log ("MS NAME STATE [audio] [bad]")"""
+    rows = []
+    for ln in (path.read_text().splitlines() if path.exists() else []):
+        f = ln.split()
+        if len(f) >= 3 and f[0].isdigit() and f[2].isdigit():
+            rows.append((int(f[0]), f[1], int(f[2])))
+    at_end = {}
+    for ms, name, st in rows:
+        if ms <= t1:
+            at_end[name] = st
+    if a["measure"] == "leds_lit":
+        return float(sum(1 for st in at_end.values() if st)), "harness ms; on is lit or glowing"
+    if a["measure"] == "led_state":
+        return float(at_end.get(a["led"], 0)), "at the phase's end"
+    want = a.get("state")
+    hit = next((ms for ms, name, st in rows if name == a["led"] and t0 <= ms <= t1 and
+                (st == want if want is not None else st)), None)
+    return (None if hit is None else float(hit - t0)), "harness ms: it calls draw() every 4 blocks (23.2 ms)"
 
 
 SUBPERIOD = 0.9         # a fraction 1/k of the period correlating this well (of the period's): the tone is k x higher

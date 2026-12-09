@@ -113,6 +113,25 @@ The spec (in `spec_ready`'s `spec`, or alone for a next round): the comment's te
     peak_dbfs = -12.0
     db = 3
 
+    [[accept]]
+    kind = "measure"           # a number the check measures in a phase of a harness script written here
+    what = "<e.g. steps every 120 ms at 125 BPM>"
+    measure = "onset_interval_ms"   # or peak_dbfs, rms_dbfs, onset_count, onset_jitter_ms, quiet_after_ms,
+                                    # led_state, leds_lit, led_after_ms (these two with led = "PLAY", "K7" ...)
+    phase = "steps"
+    want = 120.0
+    tol = 0.5                  # or min = / max =
+    script = """
+    0 phase lead
+    900 clk 125
+    1000 rt 250
+    1000 phase steps
+    3000 rt 252
+    3500 end
+    """                        # sdk/host/hb_host_sim.c lists the commands: notes, CCs, clock, keys, buttons
+
+    # A target the harness can show (timing, a level in a mode, a panel LED, a release) is a kind = "measure" above,
+    # not a [[targets]] line: the check then holds every round to it.
     [[targets]]                # everything else measurable, for the listener and the reviewer
     what = "<a measurable property>"
     value = "<value with unit>"
