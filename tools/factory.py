@@ -87,8 +87,8 @@ BUILD_TRIES = 2                                         # builder runs per reque
 PLAN_TRIES = 2                                          # planner runs per spec
 MAX_PLAN = 40_000                                       # characters of a plan kept (PLAN.md)
 MAX_NOTES = 6_000                                       # characters of an attempt's progress notes carried forward
-BUDGET_USD = {"triage": 2.0, "planner": 3.0, "reviewer": 3.0, "builder": 25.0, "fixer": 8.0}
-TIMEOUT_S = {"triage": 900, "planner": 900, "reviewer": 1200, "builder": 5400, "fixer": 2700}
+BUDGET_USD = {"triage": 2.0, "planner": 3.0, "reviewer": 5.0, "builder": 25.0, "fixer": 8.0}
+TIMEOUT_S = {"triage": 900, "planner": 900, "reviewer": 2700, "builder": 5400, "fixer": 2700}
 VERIFY_TIMEOUT_S = 2700
 DAILY_USD = float(os.environ.get("FACTORY_DAILY_USD", "40"))
 TICK_S = 600
@@ -109,6 +109,9 @@ REVIEW_MARK = "<!-- factory:review sha={} -->"
 BUILT_MARK = "<!-- factory:built pr={} -->"
 ROUND_BUILT_MARK = "<!-- factory:built pr={} round={} -->"
 FIX_MARK = "<!-- factory:fix sha={} -->"
+SEVERITY = {"must_fix": "must fix", "should_fix": "should fix", "question": "question"}    # a review finding's
+MAX_FINDINGS = 30                                       # a review's findings kept
+RFIX_DONE = ("pushed", "no change", "failed", "rejected", "held", "stale")    # a review round that is over
 STOP_MARK = "<!-- factory:stopped {} -->"
 BOT = ("fm1 factory", "fm1-factory@users.noreply.github.com")      # the dispatcher's commits
 MAX_FILE = 512 * 1024
@@ -128,6 +131,7 @@ LABELS = {                                              # all in the factory: re
     "agent-building": ("fbca04", "the builder agent has a pull request open for it"),
     "fix-1": ("f9d0c4", "the fixer agent ran once"),
     "fix-2": ("f9d0c4", "the fixer agent ran twice"),
+    "review-fix": ("f9d0c4", "the review round: the fixer agent took the review's findings (once per pull request)"),
     "awaiting-input": ("fbca04", "the factory asked questions here and waits for an answer"),
     "next-round": ("d4c5f9", "an operator asks for another round: triage drafts the next spec from the comments"),
     "needs-human": ("b60205", "the agents stopped: the maintainer decides"),
@@ -789,7 +793,8 @@ def agent(role, data, sandbox, item, dock, recheck, module=None, read=()):
     entry['outcome'] is ok, error, timeout, budget, denied or held (its text had something shaped like a credential:
     entry['why'] says so; the text stays in the run's log). recheck() -> grant is asked immediately before the agent
     starts: a denial (or any failure to verify) and nothing runs; the run's cap is the smaller of the role's and what
-    the grant has left. The builder and fixer edit only modules/<module>/ and build/ in their sandbox"""
+    the grant has left. The builder and fixer edit only modules/<module>/ and build/ in their sandbox; the reviewer
+    edits nothing, and the builder, the fixer and the reviewer may run the factory's own check and harness"""
     if role in ("builder", "fixer") and not module:
         raise ValueError(f"{role}: which module it edits")
     try:
@@ -804,16 +809,21 @@ def agent(role, data, sandbox, item, dock, recheck, module=None, read=()):
         return "", {"outcome": "denied", "why": "the grant's budget is spent"}
     trusted = f"{sys.executable} {FACTORY}/tools"
     tools = ["Read", "Grep", "Glob"]
+    checks = [f"Bash({trusted}/check_module.py:*)", f"Bash({trusted}/hbsim.py:*)",     # the factory's own copies
+              f"Bash(python3 {FACTORY}/tools/check_module.py:*)", f"Bash(python3 {FACTORY}/tools/hbsim.py:*)",
+              "Bash(ls:*)", "Bash(tail:*)", "Bash(head:*)", "Bash(wc:*)"]
     if role in ("builder", "fixer"):
         root = Path(sandbox).resolve()                  # //: an absolute path in a rule; Edit covers Write too
-        tools += [f"Edit(/{root}/modules/{module}/**)", f"Edit(/{root}/build/**)",
-                  f"Bash({trusted}/check_module.py:*)", f"Bash({trusted}/hbsim.py:*)",
-                  f"Bash(python3 {FACTORY}/tools/check_module.py:*)", f"Bash(python3 {FACTORY}/tools/hbsim.py:*)",
-                  "Bash(ls:*)", "Bash(tail:*)", "Bash(head:*)", "Bash(wc:*)"]
-    prompt = (FACTORY / "agents" / f"{role}.md").read_text() + "\n\n# Your input\n\n" + \
-        f"Your working directory is a copy of fm1-dock-mf (no git). fm1-dock (the host, to read; read-only) is at " \
-        f"{dock}, also $FM1_DOCK. The check is `{trusted}/check_module.py modules/<dir> --out build/check` and " \
-        f"`{trusted}/hbsim.py modules/<dir> [SCRIPT] --out build/hbsim`: run them exactly so.\n\n" + data
+        tools += [f"Edit(/{root}/modules/{module}/**)", f"Edit(/{root}/build/**)", *checks]
+    elif role == "reviewer":
+        tools += checks                                 # it measures; it edits nothing
+    where = ("Your working directory is fm1-dock-mf's main (no git); the pull request's tree is beside it, named "
+             "below, and the check runs on that tree: the commands below. " if role == "reviewer" else
+             f"Your working directory is a copy of fm1-dock-mf (no git). The check is "
+             f"`{trusted}/check_module.py modules/<dir> --out build/check` and "
+             f"`{trusted}/hbsim.py modules/<dir> [SCRIPT] --out build/hbsim`: run them exactly so. ")
+    prompt = (FACTORY / "agents" / f"{role}.md").read_text() + "\n\n# Your input\n\n" + where + \
+        f"fm1-dock (the host, to read; read-only) is at {dock}, also $FM1_DOCK.\n\n" + data
     env = {k: os.environ[k] for k in AGENT_ENV if k in os.environ}
     env.update(FM1_DOCK=str(dock), FM1_FACTORY_ROLE=role, HBSIM_DOCKER="1")
     run_id = f"{S.now():%Y%m%d%H%M%S}-{role}-{item}"
@@ -2024,19 +2034,50 @@ def do_builder(n, a):
         stop(FACTORY_REPO, "issue", n, a, str(e), f"build-{n}-{ap['sha'][:12]}")
 
 
+def own_job(p):
+    """the factory's build job if pull request p (of the factory) is that job's own branch, else None"""
+    job = job_for_pr(FACTORY_REPO, p["number"])
+    return job if job and p.get("headRefName") == job.get("branch") else None
+
+
+def actionable(rj):
+    """a posted review that starts the review round: a must fix, a should fix, or a question to ask"""
+    return bool(rj.get("posted") and (rj.get("questions") or
+                any(f["severity"] in ("must_fix", "should_fix") for f in rj.get("findings") or [])))
+
+
+def review_fix_due(p):
+    """pull request p's review at its head starts (or goes on with) its one review round: (review job, round job),
+    else None. The round is once per pull request: the review-fix label, added before anything is asked or run"""
+    sha0 = p["headRefOid"]
+    rj = Job(f"review-{p['number']}-{sha0[:12]}")
+    if not actionable(rj):
+        return None
+    fj = Job(f"rfix-{p['number']}-{sha0[:12]}")
+    if fj.get("phase") in RFIX_DONE:
+        return None
+    if "review-fix" in labels_of(p) and not fj.get("claimed"):
+        return None                                     # used by an earlier review of this pull request
+    return rj, fj
+
+
 def find_fixer(st):
     out = []
     for p in st["agent_prs"]:
         if "needs-human" in labels_of(p) or not job_for_pr(FACTORY_REPO, p["number"]):
             continue
         run = check_run(FACTORY_REPO, p["headRefName"], p["headRefOid"])
-        if run and run[0] == "completed" and run[1] == "failure" and \
-                authorized(authorize_pr, FACTORY_REPO, p["number"], "fixer"):
+        if not run or run[0] != "completed":
+            continue
+        due = run[1] == "failure" or (run[1] == "success" and own_job(p) and review_fix_due(p))
+        if due and authorized(authorize_pr, FACTORY_REPO, p["number"], "fixer"):
             out.append(p["number"])
     return out[:1]
 
 
 def do_fixer(n, a):
+    """the fixer on factory pull request n: CI red at its head (up to FIX_TRIES runs), or its review's findings and
+    the answers to its questions (one round per pull request)"""
     g0 = authorized(authorize_pr, FACTORY_REPO, n, "fixer")
     if not g0:
         return
@@ -2051,14 +2092,18 @@ def do_fixer(n, a):
         return g
     bj = job_for_pr(FACTORY_REPO, n)
     d = (bj.get("dir") if bj else None) or branch.split("/", 1)[1]      # a later round's branch: agent/<dir>-r<k>
+    who = answerers(policy(), comments_api(req) if req else [])
+    run = check_run(FACTORY_REPO, branch, sha0)
+    due = run and run[1] == "success" and own_job(p) and review_fix_due(p)
+    if due:
+        do_review_fix(n, a, p, g0, recheck, d, req, who, *due)
+        return
     job = Job(f"fix-{n}-{sha0[:12]}")
     if job.get("phase") == "pushed":
         return                                          # fixed already; CI runs on the new commit
-    who = answerers(policy(), comments_api(req) if req else [])
     if job.get("phase") == "awaiting-input" and resume(job, who, g0.get("at"), a) is None:
         return                                          # still waiting: nothing runs, nothing is spent
     try:
-        run = check_run(FACTORY_REPO, branch, sha0)
         if not run or run[1] != "failure":
             return
         tries = sum(f"fix-{i}" in labels_of(p) for i in range(1, FIX_TRIES + 1))
@@ -2074,63 +2119,108 @@ def do_fixer(n, a):
             job.set(claimed=tries + 1, phase="claimed")
         if fetch_pr(FACTORY_REPO, n) != sha0:
             return                                      # the PR moved meanwhile: next tick looks again
-        wt = HOME / "wt" / f"fix-{d}"
-        if job.get("phase") == "committed" and wt.exists() and \
-                git("rev-parse", "HEAD", cwd=wt, check=False).strip() == job.get("commit"):
-            publish_fix(n, a, job, wt, branch, sha0, d)  # a crash before the push: push what was built and checked
-            return
         failed = S.gh("run", "view", str(run[2]), "-R", FACTORY_REPO, "--log-failed", check=False)
         report = "\n".join(ln.split("\t", 2)[-1] for ln in failed.splitlines() if "FAIL" in ln or "ready" in ln)[-6000:]
-        wt = worktree(FACTORY_REPO, f"fix-{d}", sha0, f"fix/{d}")
-        spec = wt / "modules" / d / "spec.toml"
-        spec_text = spec.read_text() if spec.is_file() and not spec.is_symlink() else None
-        dock = dock_tree()
-        box = HOME / "sandbox" / f"fix-{d}"
-        before = export(wt, sha0, box)
-        job.set(trusted=trusted_head())
-        ops = policy()["operators"]
-        comments = "\n\n".join(f"--- {c['author']['login']} (operator):\n{c['body']}"
-                               for c in p["comments"] if c["author"]["login"] in ops)    # others' are not input
-        text, entry = agent("fixer", fence("report", report or "(no FAIL lines in the CI log: run the check)") +
-                            fence("spec", spec_text or "") + fence("comments", comments) + answers_fence(job) +
-                            f"\nDirectory: modules/{d}/\n", box, f"pr-{n}", dock, recheck, module=d)
-        if entry["outcome"] == "held":
-            job.set(phase="held")
-            raise Stop(entry["why"])
-        if entry["outcome"] != "ok":
-            job.set(phase="failed", why=entry["outcome"])
-            return
-        try:
-            res = structured(text)
-        except ValueError:
-            res = None
-        if res and res["status"] == "needs_input":
-            job.set(request=req)
-            pause(job, "fixer", res["questions"], a, "pr", n, who)
-            return
-        bad = inspect(box, before, d, spec_text)
-        if bad:
-            job.set(phase="rejected", violations=bad)
-            raise Stop("the fixer's work broke the factory's rules, so nothing was published:\n\n" +
-                       "\n".join(f"- {b}" for b in bad[:20]))
-        if not import_module(box, wt, d):
-            label(FACTORY_REPO, "pr", n, a, add=["needs-human"])
-            say(FACTORY_REPO, "pr", n, (text or "The fixer agent changed nothing.") +
-                f"\n\n---\n*Fixer run {job.get('claimed')} of {FIX_TRIES}, at {sha0[:7]}: no change.*", a,
-                mark=FIX_MARK.format(sha0))
-            job.set(phase="no change")
-            return
-        trail = dict(trailers_of(wt, sha0), **{"Factory-Role": "fixer", "Factory-Attempt": str(job.get("claimed"))})
-        c = commit(wt, f"{d}: the fixer's change for CI at {sha0[:7]}", "", trail)
-        check_trusted(job)
-        ok, _ = S.verify(wt / "modules" / d, dock_tree("fm1-dock-verify"), HOME / "checks" / job.id)
-        job.set(phase="committed", commit=c, verdict="passes" if ok else "fails", body=text)
-        publish_fix(n, a, job, wt, branch, sha0, d)
+        fix_attempt(n, a, job, p, d, req, who, recheck,
+                    brief=fence("report", report or "(no FAIL lines in the CI log: run the check)"),
+                    subject=f"{d}: the fixer's change for CI at {sha0[:7]}", attempt=str(job.get("claimed")),
+                    footer=f"Fixer run {job.get('claimed')} of {FIX_TRIES}, on {sha0[:7]}", stuck_human=True)
     except Stop as e:
         stop(FACTORY_REPO, "pr", n, a, str(e), f"fix-{n}-{sha0[:12]}")
 
 
-def publish_fix(n, a, job, wt, branch, sha0, d):
+def do_review_fix(n, a, p, g0, recheck, d, req, who, rj, job):
+    """the review round: the reviewer's questions go to the answerers first (nothing runs while one is open), then
+    one fixer run takes the must-fix and should-fix findings and the answers. Once per pull request"""
+    sha0 = p["headRefOid"]
+    try:
+        if not job.get("claimed"):
+            ok, why = budget_left("fixer", g0)
+            if not ok:
+                update_status(problem=why)
+                print(f"  fixer #{n}: {why}")
+                return
+            label(FACTORY_REPO, "pr", n, a, add=["review-fix"])          # counted before anything: once per PR
+            job.set(claimed=True, phase="claimed", request=req, pr=n, sha=sha0, review=rj.id)
+        if job.get("phase") == "claimed" and rj.get("questions"):
+            job.set(questions=rj.get("questions"), pauses=1, asked_role="reviewer")
+            ask(job, "pr", n, rj.get("questions"), 1, who, "**The reviewer asks** (from its review above). The "
+                "fixer agent takes the review's findings once these are answered; nothing runs until then.", a)
+            job.set(phase="awaiting-input")             # after the post: a crash in between asks again (once: a mark)
+            return
+        if job.get("phase") == "awaiting-input" and resume(job, who, g0.get("at"), a) is None:
+            return
+        if fetch_pr(FACTORY_REPO, n) != sha0:
+            return
+        fixes = [f for f in rj.get("findings") or [] if f["severity"] in ("must_fix", "should_fix")]
+        brief = fence("review", f"The reviewer's findings on {sha0[:7]} (CI green there). Fix each must fix and "
+                      "should fix, or say why not; the questions' answers, if any, are between <answers> tags.\n\n" +
+                      ("\n".join(f"[{f['id']}] {f['where']} ({f['severity'].replace('_', ' ')}): {f['text']}"
+                                 for f in fixes) or "(none to fix: only the answers)"))
+        job.set(ran=True)
+        fix_attempt(n, a, job, p, d, req, who, recheck, brief=brief,
+                    subject=f"{d}: the fixer's change for the review of {sha0[:7]}", attempt="review",
+                    footer=f"The review round's fixer run, on {sha0[:7]} (the commit reviewed)", stuck_human=False)
+    except Stop as e:
+        stop(FACTORY_REPO, "pr", n, a, str(e), f"rfix-{n}-{sha0[:12]}")
+
+
+def fix_attempt(n, a, job, p, d, req, who, recheck, brief, subject, attempt, footer, stuck_human):
+    """one fixer run on pull request n at its head, in a sandbox of its own; its work inspected, committed, checked
+    again here and pushed (a fast-forward). stuck_human: no change from it is needs-human"""
+    sha0, branch = p["headRefOid"], p["headRefName"]
+    wt = HOME / "wt" / f"fix-{d}"
+    if job.get("phase") == "committed" and wt.exists() and \
+            git("rev-parse", "HEAD", cwd=wt, check=False).strip() == job.get("commit"):
+        publish_fix(n, a, job, wt, branch, sha0, d, footer)  # a crash before the push: push what was built and checked
+        return
+    wt = worktree(FACTORY_REPO, f"fix-{d}", sha0, f"fix/{d}")
+    spec = wt / "modules" / d / "spec.toml"
+    spec_text = spec.read_text() if spec.is_file() and not spec.is_symlink() else None
+    dock = dock_tree()
+    box = HOME / "sandbox" / f"fix-{d}"
+    before = export(wt, sha0, box)
+    job.set(trusted=trusted_head())
+    ops = policy()["operators"]
+    comments = "\n\n".join(f"--- {c['author']['login']} (operator):\n{c['body']}"
+                           for c in p["comments"] if c["author"]["login"] in ops)    # others' are not input
+    text, entry = agent("fixer", brief + fence("spec", spec_text or "") + fence("comments", comments) +
+                        answers_fence(job) + f"\nDirectory: modules/{d}/\n", box, f"pr-{n}", dock, recheck, module=d)
+    if entry["outcome"] == "held":
+        job.set(phase="held")
+        raise Stop(entry["why"])
+    if entry["outcome"] != "ok":
+        job.set(phase="failed", why=entry["outcome"])
+        return
+    try:
+        res = structured(text)
+    except ValueError:
+        res = None
+    if res and res["status"] == "needs_input":
+        job.set(request=req)
+        pause(job, "fixer", res["questions"], a, "pr", n, who)
+        return
+    bad = inspect(box, before, d, spec_text)
+    if bad:
+        job.set(phase="rejected", violations=bad)
+        raise Stop("the fixer's work broke the factory's rules, so nothing was published:\n\n" +
+                   "\n".join(f"- {b}" for b in bad[:20]))
+    if not import_module(box, wt, d):
+        if stuck_human:
+            label(FACTORY_REPO, "pr", n, a, add=["needs-human"])
+        say(FACTORY_REPO, "pr", n, (text or "The fixer agent changed nothing.") + f"\n\n---\n*{footer}: no change.*",
+            a, mark=FIX_MARK.format(sha0))
+        job.set(phase="no change")
+        return
+    trail = dict(trailers_of(wt, sha0), **{"Factory-Role": "fixer", "Factory-Attempt": attempt})
+    c = commit(wt, subject, "", trail)
+    check_trusted(job)
+    ok, _ = S.verify(wt / "modules" / d, dock_tree("fm1-dock-verify"), HOME / "checks" / job.id)
+    job.set(phase="committed", commit=c, verdict="passes" if ok else "fails", body=text)
+    publish_fix(n, a, job, wt, branch, sha0, d, footer)
+
+
+def publish_fix(n, a, job, wt, branch, sha0, d, footer):
     c = job.get("commit")
     if a.dry_run:
         print(f"  (dry run) git push origin {c[:7]}:{branch} (a fast-forward of {sha0[:7]})")
@@ -2140,9 +2230,8 @@ def publish_fix(n, a, job, wt, branch, sha0, d):
         build.set(pushed=sorted(set(build.get("pushed", [])) | {c}))         # recorded before: the factory's commit
     git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt)          # fast-forward only: never overwrites
     job.set(phase="pushed")
-    say(FACTORY_REPO, "pr", n, (job.get("body") or "The fixer agent gave no account.") + f"\n\n---\n*Fixer run "
-        f"{job.get('claimed')} of {FIX_TRIES}, on {sha0[:7]}; this Mac's check {job.get('verdict')} at {c[:7]}.*",
-        a, mark=FIX_MARK.format(c))
+    say(FACTORY_REPO, "pr", n, (job.get("body") or "The fixer agent gave no account.") +
+        f"\n\n---\n*{footer}; this Mac's check {job.get('verdict')} at {c[:7]}.*", a, mark=FIX_MARK.format(c))
 
 
 def find_reviewer(st):
@@ -2166,6 +2255,74 @@ def find_reviewer(st):
     if failed:
         update_status(problem=f"reviewer {stamp()}: " + "; ".join(failed))
     return out[:1]
+
+
+def review_of(text):
+    """the reviewer's result, checked: {checked, findings [{id, where, severity, text}], questions (its first
+    MAX_QUESTIONS question findings, as clarification questions)}; None if the text is not JSON; ValueError if it
+    is JSON but not a review"""
+    raw = (text or "").strip()
+    if raw.startswith("```json"):
+        raw = raw[len("```json"):].lstrip()
+    if not raw.startswith("{"):
+        return None
+    try:
+        d = json.JSONDecoder().raw_decode(raw)[0]
+    except json.JSONDecodeError as e:
+        raise ValueError(f"the review is not JSON: {e}")
+    fs = d.get("findings") if isinstance(d, dict) else None
+    if not isinstance(fs, list) or len(fs) > MAX_FINDINGS:
+        raise ValueError(f"a review has findings: a list of at most {MAX_FINDINGS}")
+    out, qs, seen = [], [], set()
+    for i, f in enumerate(fs, 1):
+        if not isinstance(f, dict) or f.get("severity") not in SEVERITY or \
+                not isinstance(f.get("text"), str) or not f["text"].strip():
+            raise ValueError(f"finding {i}: severity ({', '.join(SEVERITY)}) and text")
+        fid = f.get("id") if isinstance(f.get("id"), str) and QID.match(f["id"]) else f"f{i}"
+        while fid in seen:
+            fid = f"{fid[:20]}-{i}"
+        seen.add(fid)
+        out.append({"id": fid, "where": str(f.get("where") or "")[:200], "severity": f["severity"],
+                    "text": f["text"].strip()[:2000]})
+        if f["severity"] == "question" and len(qs) < MAX_QUESTIONS:
+            qs.append({"id": fid, "question": (f"`{out[-1]['where']}`: " if out[-1]["where"] else "") + out[-1]["text"],
+                       "why": f.get("why"), "choices": f.get("choices"), "default": f.get("default"),
+                       "changes_spec": f.get("changes_spec")})
+    return {"checked": str(d.get("checked") or "")[:3000], "findings": out,
+            "questions": check_questions(qs) if qs else []}
+
+
+def review_text(r, after):
+    """the posted review, written by the dispatcher from the reviewer's checked JSON; after: what happens next"""
+    fs = r["findings"]
+    fix = [f for f in fs if f["severity"] != "question"]
+    verdict = "no findings" if not fs else "findings to fix" if fix else "needs the maintainer's decision"
+    lines = ["## Review", f"**Verdict:** {verdict}", ""]
+    if r["checked"]:
+        lines += [f"**Checked:** {r['checked']}", ""]
+    lines += [f"{i}. `{f['where'] or '(the module)'}` **{SEVERITY[f['severity']]}** `{f['id']}`: {f['text']}"
+              for i, f in enumerate(fs, 1)] or ["No findings."]
+    if after:
+        lines += ["", after]
+    return no_ping("\n".join(lines))
+
+
+def drop_stale_rounds(n, sha0, a):
+    """a review round of pull request n still waiting on an older commit: it ends (stale), and if no fixer ran in
+    it, the round is given back (the review-fix label goes) for the review of the new head"""
+    for f in sorted((HOME / "jobs").glob(f"rfix-{n}-*.json")):
+        j = Job(f.stem)
+        if f.stem == f"rfix-{n}-{sha0[:12]}" or j.get("phase") in RFIX_DONE:
+            continue
+        j.set(phase="stale")
+        waiting(j.id)
+        if not j.get("ran") and "review-fix" in labels_of(pr(FACTORY_REPO, n) or {}):
+            label(FACTORY_REPO, "pr", n, a, remove=["review-fix"])
+        req = j.get("request")
+        if req and "awaiting-input" in labels_of(issue(req) or {}) and not any(
+                Job(x.stem).get("phase") == "awaiting-input" and Job(x.stem).get("request") == req
+                for x in (HOME / "jobs").glob("*.json")):
+            label(FACTORY_REPO, "issue", req, a, remove=["awaiting-input"])
 
 
 def do_reviewer(item, a):
@@ -2206,16 +2363,49 @@ def do_reviewer(item, a):
     dirs = sorted({f["path"].split("/")[1] for f in p["files"] if f["path"].startswith("modules/")})
     specs = "".join(fence("spec", (box / "modules" / d / "spec.toml").read_text())
                     for d in dirs if (box / "modules" / d / "spec.toml").is_file())
+    trusted = f"{sys.executable} {FACTORY}/tools"
+    runs = "".join(f"- `{trusted}/check_module.py {box}/modules/{d} --out build/review/check`\n"
+                   f"- `{trusted}/hbsim.py {box}/modules/{d} {box}/modules/{d}/sim/<script> "
+                   f"--out build/review/hbsim/<script>`\n" for d in dirs)
     text, entry = agent("reviewer", f"Pull request: {repo}#{n} at {sha0}; its tree is at {box} (read it there; "
-                        "its .claude/ directories are left out, the diff shows them).\n\n"
+                        "its .claude/ directories are left out, the diff shows them).\n\nThe module's check and "
+                        "harness, on the pull request's tree, exactly so:\n" + runs + "\n"
                         + fence("description", f"#{n}: {p['title']}\n\n{p['body']}") + fence("diff", diff) + specs,
                         home, f"{repo.split('/')[1]}-pr-{n}", dock_tree(), recheck, read=[box])
+    key = f"review-{sha0[:12]}"
     if entry["outcome"] == "held":
-        stop(repo, "pr", n, a, entry["why"], f"review-{sha0[:12]}")
+        stop(repo, "pr", n, a, entry["why"], key)
         return
-    if entry["outcome"] == "ok" and text.startswith("## Review"):
-        say(repo, "pr", n, f"{text}\n\n---\n*The reviewer agent of the module factory ({FACTORY_REPO}), on "
-            f"{sha0[:7]} exactly (CI green there): a second read, not a decision.*", a, mark=REVIEW_MARK.format(sha0))
+    if entry["outcome"] != "ok":
+        return
+    foot = f"\n\n---\n*The reviewer agent of the module factory ({FACTORY_REPO}), on {sha0[:7]} exactly (CI green " \
+           "there): a second read, not a decision.*"
+    try:
+        r = review_of(text)
+    except (ValueError, TypeError) as e:
+        update_status(problem=f"reviewer on #{n}: {str(e)[:160]} ({stamp()})")
+        print(f"  reviewer #{n}: {e}")
+        return                                          # nothing posted, nothing started: the run's log has it
+    if r is None:                                       # a review in plain Markdown: posted, it starts nothing
+        if text.startswith("## Review"):
+            say(repo, "pr", n, text + foot, a, mark=REVIEW_MARK.format(sha0))
+        return
+    rj = Job(f"review-{n}-{sha0[:12]}")
+    rj.set(pr=n, sha=sha0, findings=r["findings"], questions=r["questions"], checked=r["checked"])
+    after = ""
+    if own_job(p):
+        drop_stale_rounds(n, sha0, a)
+    if own_job(p) and actionable(dict(rj.d, posted=True)):
+        if "review-fix" in labels_of(pr(repo, n)) and not Job(f"rfix-{n}-{sha0[:12]}").get("claimed"):
+            after = "**This pull request's review round is used:** what is left here is the maintainer's."
+        else:
+            first = "the questions are asked below first, then " if r["questions"] else ""
+            after = (f"**The review round starts:** {first}the fixer agent takes the must-fix and should-fix findings "
+                     "(once on this pull request).")
+            if len([f for f in r["findings"] if f["severity"] == "question"]) > len(r["questions"]):
+                after += f" Questions after the first {MAX_QUESTIONS} are for the maintainer."
+    say(repo, "pr", n, review_text(r, after) + foot, a, mark=REVIEW_MARK.format(sha0))
+    rj.set(posted=True)
 
 
 ROLES = {"triage": (find_triage, do_triage), "reviewer": (find_reviewer, do_reviewer),
