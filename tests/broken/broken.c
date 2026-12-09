@@ -12,8 +12,10 @@
  *   BUG_RAM       a 48 KiB echo buffer                          ([budgets] ram_kib)
  *   BUG_FLASH     a 48 KiB constant table                       ([budgets] flash_kib)
  *   BUG_SLOW      work wasted in every block                    ([budgets] cpu_worst_pct, in fm1-emu)
+ *   BUG_DRIFT     CC 80's repeat restarts a held note every 130 ms, not 120 ([[accept]] kind = "measure")
  * With no BUG_*, it is the control: in tune (equal temperament, A4 = 440 Hz), a triangle at about -15 dBFS for
- * velocity 100, and well inside every budget its spec sets. */
+ * velocity 100, and well inside every budget its spec sets. CC 80 at 64 or more is its repeat: a held note starts again
+ * every STEP_MS (120 ms of the module's own time), from silence, as a sequencer's steps would; off by default. */
 #include "hb_module.h"
 
 static const hb_host_t *H;
@@ -37,9 +39,41 @@ static uint32_t epos;
 static const uint8_t bloat[48u * 1024u] = {1};              /* 48 KiB of constant data, nearly all zero */
 #endif
 
+#ifdef BUG_DRIFT
+#define STEP_MS 130u
+#else
+#define STEP_MS 120u
+#endif
+#define STEP_Q16 ((int32_t)((uint64_t)STEP_MS * 24000000u * 65536u / 544000u))     /* a step in Q16 frames */
+static uint32_t repeat_on;
+static int32_t rep_left;                                    /* Q16 frames to the next restart */
+
+static void restart(void)
+{
+    for (uint32_t v = 0; v < NV; v++) if (voice[v].gate) voice[v].amp = 0, voice[v].ph = 0;
+}
+
 static int32_t tri(uint32_t ph) { int32_t x = (int32_t)(ph >> 16) - 32768; return (x < 0 ? -x : x) * 2 - 32767; }
 
+static void synth(int32_t *out, uint32_t n);
+
 static void render(int32_t *out, uint32_t n)
+{
+    uint32_t done = 0;
+    while (done < n) {                                      /* the block cut at each restart of the repeat */
+        uint32_t len = n - done;
+        if (repeat_on) {
+            if (rep_left <= 0) { restart(); rep_left += STEP_Q16; continue; }
+            uint32_t f = ((uint32_t)rep_left + 0xFFFFu) >> 16;
+            if (f < len) len = f;
+        }
+        synth(out + 2u * done, len);
+        if (repeat_on) rep_left -= (int32_t)(len << 16);
+        done += len;
+    }
+}
+
+static void synth(int32_t *out, uint32_t n)
 {
 #ifdef BUG_SLOW
     for (volatile uint32_t w = 0; w < SLOW_LOOPS; w++) {}  /* nothing, slowly */
@@ -112,6 +146,7 @@ static void cc(uint32_t ch, uint32_t num, uint32_t val)
     (void)ch;
     (void)val;
     if (num == 123u) for (uint32_t v = 0; v < NV; v++) voice[v].gate = 0;    /* all notes off: right in every variant */
+    if (num == 80u) { repeat_on = val >= 64u; rep_left = STEP_Q16; }
 #ifdef BUG_CARRY
     if (num == 7u) loud = val >= 64u;
 #endif
@@ -122,6 +157,7 @@ static int init(const hb_host_t *h) { H = h; return 0; }
 static void release(void)
 {
     for (uint32_t v = 0; v < NV; v++) voice[v].gate = voice[v].amp = 0;
+    repeat_on = 0;
 #ifdef BUG_RAM
     for (uint32_t i = 0; i < sizeof echo / sizeof echo[0]; i++) echo[i] = 0;
 #endif

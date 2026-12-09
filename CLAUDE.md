@@ -54,8 +54,15 @@ What it checks:
 5. **Meets its spec.** A module with `spec.toml` must stay within its `[budgets]` (RAM, the `.dock`'s size, the worst
    block in fm1-emu) and meet each `[[accept]]`: `kind = "pitch"` (a held note's fundamental, in cents of `hz`; a
    note 2-8 times too high is caught and named, but a fundamental some 13 dB under its second harmonic reads as an
-   octave up) or `kind = "level"` (a held note's peak, in dB of `peak_dbfs`). Each `[[accept]]` is measured in a
-   harness run of its own, from a fresh init: the module's defaults, then only that criterion's `cc`.
+   octave up), `kind = "level"` (a held note's peak, in dB of `peak_dbfs`) or `kind = "measure"`: a harness script
+   written in the spec itself (so nobody but the approver sets the test), and one number the check measures in one
+   of its phases: `peak_dbfs`, `rms_dbfs`, `onset_count`, `onset_interval_ms`, `onset_jitter_ms` (steps, an
+   arpeggio, a rhythm), `quiet_after_ms`, `led_state`, `leds_lit`, `led_after_ms` (the panel), against `want` ±`tol`,
+   or `min` / `max`. Each `[[accept]]` is measured in a harness run of its own, from a fresh init: the module's
+   defaults, then only that criterion's `cc` (or its script). Times in the sound are the module's own (its frames at
+   44 117.6 Hz, as on the FM-1); times in the LED log are the harness's, which calls `draw()` every 4 blocks. An
+   onset is good to about one period of its note (a C2's is 15 ms): the mean spacing of N steps to a period / (N - 1),
+   the jitter to a period, so time steps on a high note or a click where the jitter matters.
 
 6. **Has its card.** `catalog.json` beside the module: its card on fm1-dock's module page (`docs/catalog.md`), with
    lengths like the page's other cards. A factory module without one gets a warning: it cannot ship to fm1-dock.
@@ -66,8 +73,8 @@ harness image, and a SHA-256 of every file the check made.
 
 `tools/hbsim.py modules/NAME [SCRIPT]` runs levels 2-3 alone, in seconds. Write your own script in its format
 (`sdk/host/hb_host_sim.c` lists the commands) to test a feature while you work; keep its output under `build/`.
-`tests/broken/` holds nine modules broken on purpose, one bug each: three the harness catches (`nan`, `overflow`,
-`stuck`) and six against a spec (`octave`, `quiet`, `carry`, `fat`, `bloat`, `slow`), plus `control`, the same synth
+`tests/broken/` holds ten modules broken on purpose, one bug each: three the harness catches (`nan`, `overflow`,
+`stuck`) and seven against a spec (`octave`, `quiet`, `carry`, `fat`, `bloat`, `slow`, `drift`), plus `control`, the same synth
 without a bug. `tests/broken/expect.py` checks that each still fails for its own reason and the control passes
 (`slow` and `control` need fm1-emu); `tests/check/` tests the check's measurements on synthetic tones. Never "fix"
 them.

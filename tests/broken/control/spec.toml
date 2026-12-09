@@ -18,3 +18,20 @@ note = 60
 velocity = 100
 peak_dbfs = -15.0
 db = 3
+
+[[accept]]
+kind = "measure"
+what = "repeat steps every 120 ms"
+measure = "onset_interval_ms"
+phase = "steps"
+want = 120.0
+tol = 0.5
+script = """
+0 phase lead
+900 cc 80 127
+1000 phase steps
+1000 on 81 100
+3000 off 81
+3100 cc 80 0
+3600 end
+"""

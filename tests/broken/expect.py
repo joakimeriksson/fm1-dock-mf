@@ -4,7 +4,7 @@
 check that names its bug (a check that passes broken modules is no check); the control, the same synth without a
 bug, must pass every check, its spec's included (a check that fails everything is no check either).
 
-The six broken against a spec (level 5) must fail that check alone: each is the control with one bug, so any other
+The seven broken against a spec (level 5) must fail that check alone: each is the control with one bug, so any other
 failure means the fixture is broken, not the module. `slow` and the control need fm1-emu (FM1_LIVE): without it
 this test fails, unless --no-emu says to skip them, which it prints.
 
@@ -27,9 +27,10 @@ EXPECT = {      # the module: the check that must fail, a word its message must 
     "fat": ("accept: RAM budget", "of the spec's 16 KiB", True, False),
     "bloat": ("accept: flash budget", "of the spec's 16 KiB", True, False),
     "slow": ("accept: CPU budget", "the spec's budget 10 %", True, True),
+    "drift": ("accept: repeat steps every 120 ms", "the spec's 120.0", True, False),
 }
 CONTROL = ("accept: RAM budget", "accept: flash budget", "accept: CPU budget", "accept: tuning, A4",
-           "accept: level at velocity 100")
+           "accept: level at velocity 100", "accept: repeat steps every 120 ms")
 out = FACTORY / "build" / "check-broken"
 skip_emu = "--no-emu" in sys.argv[1:]
 live = Path(os.environ.get("FM1_LIVE", Path.home() / "work/fm1-emu/target/release/fm1-live")).expanduser()
