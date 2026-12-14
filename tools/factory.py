@@ -145,8 +145,7 @@ LABELS = {                                              # all in the factory: re
     "review-fix": ("f9d0c4", "the review round: the fixer agent took the review's findings (once per pull request)"),
     "awaiting-input": ("fbca04", "the factory asked questions here and waits for an answer"),
     "next-round": ("d4c5f9", "an operator asks for another round: triage drafts the next spec from the comments"),
-    "next-milestone": ("d4c5f9", ("an operator lets the factory go on past a milestone's stop (listen, an open "
-                                  "must-fix, a changed target)")),
+    "next-milestone": ("d4c5f9", "an operator lets the factory go on past a milestone's stop"),
     "needs-human": ("b60205", "the agents stopped: the maintainer decides"),
     "factory-status": ("5319e7", "the factory's status issue: open or closed, and what it is doing"),
 }

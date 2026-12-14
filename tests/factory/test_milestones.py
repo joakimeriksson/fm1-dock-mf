@@ -279,6 +279,12 @@ milestone = "song"
 
 
 class Shape(Base):
+    def test_every_label_fits_github(self):
+        for name, (color, text) in factory.LABELS.items():
+            self.assertLessEqual(len(text), 100, name)          # GitHub refuses a longer description (HTTP 422)
+            self.assertLessEqual(len(name), 50, name)
+            self.assertRegex(color, r"^[0-9a-f]{6}$", name)
+
     def test_malformed_milestones_stop_before_any_agent(self):
         self.w.request(spec=SPEC_TOML + '\n[[milestones]]\nname = "Voice One"\nwhat = "x"\n')
         self.assertEqual(self.due(), [7])                       # so the tick says why
