@@ -62,7 +62,9 @@ What it checks:
    defaults, then only that criterion's `cc` (or its script). Times in the sound are the module's own (its frames at
    44 117.6 Hz, as on the FM-1); times in the LED log are the harness's, which calls `draw()` every 4 blocks. An
    onset is good to about one period of its note (a C2's is 15 ms): the mean spacing of N steps to a period / (N - 1),
-   the jitter to a period, so time steps on a high note or a click where the jitter matters.
+   the jitter to a period, so time steps on a high note or a click where the jitter matters. A spec with
+   `[[milestones]]` (built in order under one approval, `tools/milestones.py`) is held to the criteria due by the
+   milestone `spec.toml`'s header names (`# milestone: 2 of 4, kit`), every one when it names none.
 
 6. **Has its card.** `catalog.json` beside the module: its card on fm1-dock's module page (`docs/catalog.md`), with
    lengths like the page's other cards. A factory module without one gets a warning: it cannot ship to fm1-dock.

@@ -71,6 +71,9 @@ import importlib.util  # noqa: E402
 _spec = importlib.util.spec_from_file_location("hbsim", FACTORY / "tools" / "hbsim.py")
 hbsim = importlib.util.module_from_spec(_spec)      # the factory's, by its path: fm1-dock's tools/ goes first on
 _spec.loader.exec_module(hbsim)                     # sys.path once hbmod is in, and must not shadow it
+_spec = importlib.util.spec_from_file_location("milestones", FACTORY / "tools" / "milestones.py")
+milestones = importlib.util.module_from_spec(_spec)  # (the same: by its path)
+_spec.loader.exec_module(milestones)
 sys.path.insert(0, str(DOCK / "tools"))
 import hbmod  # noqa: E402  (fm1-dock's)
 
@@ -353,7 +356,18 @@ def read_spec(mdir, rep):
         why = measure_problem(a) if a.get("kind") == "measure" else None
         if why:
             rep.check("spec", False, f"[[accept]] {i + 1} ({a.get('what') or 'measure'}): {why}")
+    try:
+        spec["_now"] = milestones.now(spec, f.read_text())
+    except ValueError as e:
+        rep.check("spec", False, str(e))
+        spec["_now"] = None
     rep.d["spec"] = {"file": str(shown(f)), "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
+    if spec.get("milestones") and spec["_now"]:
+        ms, now = spec["milestones"], spec["_now"]
+        later = [a.get("what") or a.get("kind") for a in spec.get("accept", []) if milestones.due_from(spec, a) > now]
+        rep.d["milestone"] = {"now": now, "of": len(ms), "name": ms[now - 1]["name"], "later": later}
+        print(f"  milestone {now} of {len(ms)} ({ms[now - 1]['name']}): " +
+              (f"{len(later)} criteria of later milestones not checked yet" if later else "every criterion is due"))
     return spec
 
 
@@ -375,9 +389,9 @@ def check_acceptance(mdir, out, rep, spec, session, size):
         else:
             rep.check("accept: CPU budget", False, "not measured (no fm1-emu run: --no-emu, or not a synth)",
                       warn=True)
-    check_measures(mdir, out, rep, [a for a in spec.get("accept", []) if a.get("kind") == "measure" and
-                                    not measure_problem(a)], session)
-    items = [a for a in spec.get("accept", []) if a.get("kind") in NOTE_KINDS]
+    due = milestones.due(spec, spec.get("_now") or 1)      # a spec with milestones: those due by the one built
+    check_measures(mdir, out, rep, [a for a in due if a.get("kind") == "measure" and not measure_problem(a)], session)
+    items = [a for a in due if a.get("kind") in NOTE_KINDS]
     if not items:
         return
     # each criterion in a harness run of its own: a fresh init, the module's defaults, then only its own CCs (one

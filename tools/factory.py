@@ -51,6 +51,13 @@ round's open pull request (a fast-forward, at a head the factory pushed) or, onc
 agent/<dir>-r<k> from main with a new version. Budgets: a spec's [budget] (usd for the round, <role>_run for one
 run) within the allowlist's max_round_usd and max_run_usd; daily_usd there sets the day's ceiling.
 
+Milestones: an approved spec may list its rounds in order ([[milestones]], tools/milestones.py) under its one
+approval and one budget. Each after the first is built onto the same pull request without a new approval while the
+check is green on its head, the review there has no must-fix open, no review round is under way, and the budget holds
+a plan and a build; it stops and says why after a listen milestone, before one that redefines an earlier target, and
+while a must-fix is open, until an operator's next-milestone (added after that comment). spec.toml's header names the
+milestone built, and the check holds the module to the criteria due by it. agents/README.md, Milestones.
+
 Scheduling: one lock for ticks and runs. close stops new work at once; a run under way finishes and the job is then
 unloaded (close --now unloads at once, which kills the run: launchd stops the whole process group). Each agent run
 has a time limit (TIMEOUT_S), a cost cap (BUDGET_USD) and must fit under the day's ceiling (DAILY_USD, counting each
@@ -75,6 +82,8 @@ import time
 import tomllib
 import traceback
 from pathlib import Path
+
+import milestones  # (tools/milestones.py: the spec's milestones, shared with the check)
 
 FACTORY = Path(__file__).resolve().parents[1]          # the trusted checkout: its tools are the ones that judge
 HOME = Path(os.environ.get("FACTORY_HOME", Path.home() / ".fm1-factory"))
@@ -108,6 +117,8 @@ PLAN_MARK = "<!-- factory:plan spec={} -->"
 REVIEW_MARK = "<!-- factory:review sha={} -->"
 BUILT_MARK = "<!-- factory:built pr={} -->"
 ROUND_BUILT_MARK = "<!-- factory:built pr={} round={} -->"
+MILESTONE_BUILT_MARK = "<!-- factory:built pr={} round={} milestone={} -->"
+HOLD_MARK = "<!-- factory:hold {} -->"                  # a milestone's stop: the build job that finished it
 FIX_MARK = "<!-- factory:fix sha={} -->"
 SEVERITY = {"must_fix": "must fix", "should_fix": "should fix", "question": "question"}    # a review finding's
 MAX_FINDINGS = 30                                       # a review's findings kept
@@ -134,6 +145,8 @@ LABELS = {                                              # all in the factory: re
     "review-fix": ("f9d0c4", "the review round: the fixer agent took the review's findings (once per pull request)"),
     "awaiting-input": ("fbca04", "the factory asked questions here and waits for an answer"),
     "next-round": ("d4c5f9", "an operator asks for another round: triage drafts the next spec from the comments"),
+    "next-milestone": ("d4c5f9", ("an operator lets the factory go on past a milestone's stop (listen, an open "
+                                  "must-fix, a changed target)")),
     "needs-human": ("b60205", "the agents stopped: the maintainer decides"),
     "factory-status": ("5319e7", "the factory's status issue: open or closed, and what it is doing"),
 }
@@ -898,9 +911,20 @@ def spec_block(text):
     return toml, data
 
 
-def spec_file(toml, origin):
-    """modules/<dir>/spec.toml as the dispatcher writes it: where it came from, then the TOML exactly"""
-    return f"# The spec the maintainer approved: {origin}\n# sha256 of the TOML below: {sha(toml)}\n" + toml
+def draft_note(text):
+    """a line under a drafted spec when its milestones cannot be built as written (else empty): the operator corrects
+    it before agent-ready, rather than learn it from the builder's stop"""
+    try:
+        why = milestones.problem(spec_block(text)[1])
+    except Stop:
+        return ""
+    return f"\n> **The factory's check of this draft:** {why}. Correct it before adding `agent-ready`.\n" if why else ""
+
+
+def spec_file(toml, origin, milestone=""):
+    """modules/<dir>/spec.toml as the dispatcher writes it: where it came from (and the milestone being built, for
+    the check: tools/milestones.py), then the TOML exactly"""
+    return f"# The spec the maintainer approved: {origin}\n# sha256 of the TOML below: {sha(toml)}\n{milestone}" + toml
 
 
 def sha(text):
@@ -936,7 +960,11 @@ class Denied(Exception):
     """no valid authorization: no agent runs (the reason in str)"""
 
 
-class BadBudget(Denied):
+class BadSpec(Denied):
+    """the approved spec cannot be built as it is (its [budget] or its [[milestones]]): the operator corrects it"""
+
+
+class BadBudget(BadSpec):
     """the approved spec's [budget] is malformed or over the allowlist's limits: the operator corrects the spec"""
 
 
@@ -1108,6 +1136,10 @@ def authorize_build(n):
         usd, caps = spec_budget(ap["data"], pol)
     except BadBudget as e:
         raise BadBudget(str(e), ap["sha"][:12])
+    why = milestones.problem(ap["data"])
+    if why:
+        raise BadSpec(f"the spec's milestones: {why}", ap["sha"][:12])
+    ap["milestones"] = milestones.listed(ap["data"])
     key = f"{FACTORY_REPO}#{n}:build:{ap['sha'][:12]}"
     g = grant(FACTORY_REPO, "issue", n, "builder", ap["sha"], usd - grant_spent(key), ev["actor"]["login"],
               ev["created_at"], key=key)
@@ -1125,22 +1157,22 @@ def job_for_pr(repo, n):
         except (OSError, json.JSONDecodeError):
             continue
         if d.get("pr") == n:
-            found.append((d.get("round", 1), f.stem))
-    return Job(max(found)[1]) if found else None
+            found.append((d.get("round", 1), d.get("milestone", 1), f.stem))
+    return Job(max(found)[2]) if found else None
 
 
-def round_job(n, k):
-    """request n's build job for round k (round 1's keeps its old name)"""
-    return Job(f"build-{n}" if k == 1 else f"build-{n}-r{k}")
+def round_job(n, k, m=1):
+    """request n's build job for round k, milestone m (round 1's first keeps its old name)"""
+    return Job(f"build-{n}" + (f"-r{k}" if k > 1 else "") + (f"-m{m}" if m > 1 else ""))
 
 
 def request_jobs(n):
-    """request n's build jobs: [(round, Job)], by round"""
+    """request n's build jobs: [((round, milestone), Job)], in the order they were built"""
     out = []
     for f in (HOME / "jobs").glob(f"build-{n}*.json"):
-        m = re.fullmatch(rf"build-{n}(?:-r(\d+))?", f.stem)
+        m = re.fullmatch(rf"build-{n}(?:-r(\d+))?(?:-m(\d+))?", f.stem)
         if m:
-            out.append((int(m[1] or 1), Job(f.stem)))
+            out.append(((int(m[1] or 1), int(m[2] or 1)), Job(f.stem)))
     return sorted(out, key=lambda x: x[0])
 
 
@@ -1154,6 +1186,110 @@ def module_head(n):
     if (p or {}).get("state") == "OPEN":
         return p["headRefOid"], p, jobs[-1]
     return "origin/main", None, jobs[-1]
+
+
+# ---- milestones: an approved spec's rounds in order, under its one approval (tools/milestones.py: the format). The
+# first is built like any round; each next one onto the last one's pull request without a new approval, while the check
+# is green there, its review has no must-fix open, no review round is under way, and the spec's budget still holds a
+# plan and a build. The factory stops and says why after a milestone marked listen, before one that redefines an
+# earlier milestone's target, and while a must-fix is open; an operator's next-milestone, added after that comment,
+# lets it go on. A spent budget is a stop no label lifts: more money is a new spec, approved again (next-round).
+
+def step_name(ap, m=None):
+    """'round 2', 'milestone 2 of 4 (kit)', 'round 2, milestone 2 of 4 (kit)', or '' (round 1, no milestones)"""
+    k, ms = ap.get("round", 1), ap.get("milestones") or []
+    m = m or ap.get("milestone", 1)
+    return ", ".join(([f"round {k}"] if k > 1 else []) +
+                     ([f"milestone {m} of {len(ms)} ({ms[m - 1]['name']})"] if ms else []))
+
+
+def hold_comment(n, key):
+    """the factory's stop comment on request n for key (a build job's id, or it with -spent), or None"""
+    return next((c for c in comments_api(n) if HOLD_MARK.format(key) in c["body"]), None)
+
+
+def lifted(n, c):
+    """an operator's next-milestone on request n, added after stop comment c: its event, else None"""
+    ev = label_event(FACTORY_REPO, n, "next-milestone")
+    if ev and (ev.get("actor") or {}).get("login") in policy()["operators"] and ev["created_at"] > c["created_at"]:
+        return ev
+    return None
+
+
+def milestone_step(n, ap, g):
+    """what request n's approved spec builds next: {state, m, ...}. state: build (milestone m, new or under way;
+    fresh: nothing of this spec built yet), wait (why: its check, its review or the review's round are not done), hold
+    (why: reasons to stop; posted: said already), spent (why: the budget; nothing lifts it) or done"""
+    k, ms = ap.get("round", 1), ap.get("milestones") or []
+    jobs = [(km[1], j) for km, j in request_jobs(n) if km[0] == k and j.get("spec") == ap["sha"]]
+    if not jobs:
+        return {"state": "build", "m": 1, "fresh": True}
+    m, j = jobs[-1]
+    if j.get("phase") != "done":
+        return {"state": "build", "m": m}
+    if m >= max(1, len(ms)):
+        return {"state": "done", "m": m}
+    nxt, reasons = m + 1, []
+    p = pr(FACTORY_REPO, j.get("pr")) if j.get("pr") else None
+    if (p or {}).get("state") == "OPEN":             # (merged: the maintainer took it; closed: round_base stops)
+        head = p["headRefOid"]
+        if "needs-human" in labels_of(p):
+            return {"state": "wait", "m": nxt, "why": f"{FACTORY_REPO}#{p['number']} is labelled needs-human"}
+        run = check_run(FACTORY_REPO, p["headRefName"], head)
+        if not run or run[0] != "completed" or run[1] != "success":
+            return {"state": "wait", "m": nxt, "why": f"the check on {head[:7]} is not green"}
+        rj = Job(f"review-{p['number']}-{head[:12]}")
+        if not rj.get("posted"):
+            return {"state": "wait", "m": nxt, "why": f"{head[:7]} has no review yet"}
+        if review_fix_due(p):
+            return {"state": "wait", "m": nxt, "why": "the review's round is under way"}
+        must = [f for f in rj.get("findings") or [] if f.get("severity") == "must_fix"]
+        if must:
+            reasons.append(f"the review of {head[:7]} has must-fix findings open: " +
+                           ", ".join(f"`{f['id']}`" for f in must[:8]))
+    need = run_cap("planner", g) + run_cap("builder", g)
+    if g["budget"] < need:
+        return {"state": "spent", "m": nxt, "job": j, "why": [(
+            f"the spec's budget is spent: ${g['round_usd'] - g['budget']:.2f} of ${g['round_usd']:.2f}, and "
+            f"milestone {nxt}'s plan and build may cost ${need:.2f}")]}
+    if ms[m - 1].get("listen"):
+        reasons.append(f"milestone {m} ({ms[m - 1]['name']}) is a listen stop" +
+                       (f": {FACTORY_REPO}#{p['number']} at {p['headRefOid'][:7]}" if (p or {}).get("state") == "OPEN"
+                        else ""))
+    reasons += [f"milestone {nxt} ({ms[nxt - 1]['name']}) changes `{what}`, a target of milestone {early}"
+                for what, early in milestones.changes(ap["data"], nxt)]
+    if not reasons:
+        return {"state": "build", "m": nxt}
+    c = hold_comment(n, j.id)
+    if c and lifted(n, c):
+        return {"state": "build", "m": nxt, "lifted": True}
+    return {"state": "hold", "m": nxt, "job": j, "why": reasons, "posted": bool(c)}
+
+
+def post_hold(n, ap, st, a):
+    """say once on request n why the factory stopped between two milestones"""
+    j, nxt, ms = st["job"], st["m"], ap["milestones"]
+    whys = "\n".join(f"- {w}" for w in st["why"])
+    before = f"before {step_name(ap, nxt)}: {ms[nxt - 1]['what']}"
+    if st["state"] == "spent":
+        say(FACTORY_REPO, "issue", n, f"**The factory stopped** {before}\n\n{whys}\n\nNo label lifts this: for more, "
+            "comment and add `next-round` (triage drafts the rest as a new spec, approved again).", a,
+            mark=HOLD_MARK.format(j.id + "-spent"))
+        return
+    say(FACTORY_REPO, "issue", n, f"**The factory stopped** {before}\n\n{whys}\n\nTo go on, an operator adds "
+        "`next-milestone` (after this comment): the next milestone is then planned and built under the same approval. "
+        "To change course instead, comment and add `next-round`.", a, mark=HOLD_MARK.format(j.id))
+    S.notify("FM-1 factory", f"#{n} stopped {before}"[:200])
+
+
+def milestone_due(n):
+    """request n, built already, has a milestone to build or a stop to say (its spec has milestones)"""
+    res = authorized(authorize_build, n)
+    if not res or not res[1].get("milestones"):
+        return False
+    st = milestone_step(n, res[1], res[0])
+    return (st["state"] == "build" and not st.get("fresh")) or (st["state"] in ("hold", "spent") and not (
+        hold_comment(n, st["job"].id + ("-spent" if st["state"] == "spent" else ""))))
 
 
 def status_grant(repo, sha0, role, pol):
@@ -1216,7 +1352,7 @@ def bad_budget(n):
     """(why, key) when request n's approved spec is turned down for its [budget] alone, else None"""
     try:
         authorize_build(n)
-    except BadBudget as e:
+    except BadSpec as e:
         return e.args[0], f"budget-{n}-{e.args[1] if len(e.args) > 1 else ''}"
     except Exception:                                   # noqa: BLE001: any other doubt is a plain denial
         return None
@@ -1568,7 +1704,8 @@ def publish_triage(n, job, a):
     extra = "".join(f"\n**{t}:**\n" + "\n".join(f"- {x}" for x in res[k]) + "\n" for k, t in
                     (("decisions", "Decided in the conversation"), ("defaults", "Proposed defaults"),
                      ("human_checks", "Remaining human checks")) if res.get(k))
-    say(FACTORY_REPO, "issue", n, f"{SPEC_MARK}\n{no_ping(res['spec'])}\n{no_ping(extra)}\n---\n*Drafted by the "
+    say(FACTORY_REPO, "issue", n, f"{SPEC_MARK}\n{no_ping(res['spec'])}\n{no_ping(extra)}{draft_note(res['spec'])}"
+        f"\n---\n*Drafted by the "
         f"triage agent of the module factory ({FACTORY_REPO}). To approve it as it stands, add `agent-ready`. To change "
         "it, edit this comment first: the builder builds the TOML of the latest of these comments by an operator, and "
         "only if an operator added `agent-ready` after its last edit.*", a)
@@ -1627,7 +1764,8 @@ def do_round_triage(n, a):
             print(f"  triage #{n} round {k}: the draft names modules/{data2['module']['dir']}, not modules/{d}; "
                   "not posted")
             return
-        say(FACTORY_REPO, "issue", n, f"{text}\n\n---\n*Round {k}, drafted by the triage agent from round {k0}'s spec "
+        say(FACTORY_REPO, "issue", n, f"{text}\n{draft_note(text)}\n---\n*Round {k}, drafted by the triage agent "
+            f"from round {k0}'s spec "
             f"and the comments since, on the module as it stands ({where}). It is the whole module as it should be "
             "after this round. To approve it as it stands, add `agent-ready`; to change it (the `[budget]` too), edit "
             "this comment first. Approving it builds onto the open pull request if there is one, else a new branch "
@@ -1638,12 +1776,21 @@ def do_round_triage(n, a):
 
 
 def find_builder(st):
-    if st["open_agent_prs"] >= MAX_OPEN:
-        return []
+    """an approved request to build (while fewer than MAX_OPEN agent pull requests are open), or a built one whose
+    next milestone is due or whose milestones' stop is still to be said"""
     items = ghj("issue", "list", "-R", FACTORY_REPO, "--state", "open", "--label", "agent-ready", "-L", "20",
                 "--json", "number,labels") or []
-    return [i["number"] for i in items if not {"agent-building", "needs-human"} & labels_of(i)
-            and (authorized(authorize_build, i["number"]) or bad_budget(i["number"]))][:1]
+    out = []
+    for i in items:
+        labs, n = labels_of(i), i["number"]
+        if "needs-human" in labs:
+            continue
+        if "agent-building" in labs:
+            if milestone_due(n):
+                out.append(n)
+        elif st["open_agent_prs"] < MAX_OPEN and (authorized(authorize_build, n) or bad_budget(n)):
+            out.append(n)
+    return out[:1]
 
 
 def money(n, ap):
@@ -1656,11 +1803,26 @@ def money(n, ap):
     return f"${usd:.2f}, ${grant_spent(key):.2f} spent"
 
 
+def milestone_row(ap):
+    """the PR table's line on the spec's milestones: which this is, and what comes after it (empty without)"""
+    ms, m = ap.get("milestones") or [], ap.get("milestone", 1)
+    if not ms:
+        return ""
+    if m == len(ms):
+        after = "the last: the maintainer listens and merges"
+    elif ms[m - 1].get("listen"):
+        after = f"next {ms[m]['name']}, after the maintainer listens (`next-milestone` on the request)"
+    else:
+        after = (f"next {ms[m]['name']}, by itself once the check is green, the review has no must-fix and the "
+                 "budget holds")
+    return f"| Milestone | {m} of {len(ms)}, {ms[m - 1]['name']}: {ms[m - 1]['what']}; {after} |\n"
+
+
 def pr_body(text, n, ap, verdict):
     k = ap.get("round", 1)
     return ((text or f"For {FACTORY_REPO}#{n}.").strip() +
             f"\n\n---\n| | |\n| --- | --- |\n| Request | {FACTORY_REPO}#{n}" + (f", round {k}" if k > 1 else "") +
-            f" |\n| Spec | `{ap['sha'][:16]}` ({ap['origin']}) |\n| Budget | {money(n, ap)} |\n"
+            f" |\n| Spec | `{ap['sha'][:16]}` ({ap['origin']}) |\n{milestone_row(ap)}| Budget | {money(n, ap)} |\n"
             f"| This Mac's check | {verdict} |\n| Listened | not yet: `tools/factory.py accept <PR> --listened` |\n"
             f"| Played on an FM-1 | not yet: `tools/factory.py accept <PR> --hardware` |\n\n"
             "*Built by the builder agent (tools/factory.py). CI decides; the maintainer listens.*")
@@ -1697,29 +1859,37 @@ def reconcile_build(n, ap, a):
 
 def open_pr(n, ap, branch, text, verdict, a, job=None):
     job = job or Job(f"build-{n}")
-    k = ap.get("round", 1)
+    k, m, step = ap.get("round", 1), ap.get("milestone", 1), step_name(ap)
+    first = k == 1 and m == 1
     if a.dry_run:
         print(f"  (dry run) gh pr create -R {FACTORY_REPO} --draft --head {branch}\n" +
               "\n".join("    | " + ln for ln in pr_body(text, n, ap, verdict).splitlines()))
         return
     if not any(p["state"] == "OPEN" for p in prs_for(FACTORY_REPO, branch)):
         S.gh("pr", "create", "-R", FACTORY_REPO, "--draft", "--base", "main", "--head", branch,
-             "--title", f"{ap['dir'].upper()}: " + ("new module" if k == 1 else f"round {k}") + " (agent)",
+             "--title", f"{ap['dir'].upper()}: " + ("new module" if first else step) + " (agent)",
              "--body", postable(pr_body(text, n, ap, verdict)))
     num = next(p["number"] for p in prs_for(FACTORY_REPO, branch) if p["state"] == "OPEN")
     job.set(phase="pr", pr=num)
     label(FACTORY_REPO, "issue", n, a, add=["agent-building"])
     say(FACTORY_REPO, "issue", n, "The builder agent has a draft pull request for this" +
-        (f" (round {k})" if k > 1 else "") + f": {FACTORY_REPO}#{num} (branch `{branch}`).", a,
-        mark=BUILT_MARK.format(num) if k == 1 else ROUND_BUILT_MARK.format(num, k))
+        (f" ({step})" if step else "") + f": {FACTORY_REPO}#{num} (branch `{branch}`).", a,
+        mark=built_mark(num, k, m))
     job.set(phase="done")
+
+
+def built_mark(num, k, m):
+    """the mark of a build's announcement: once per pull request, round and milestone"""
+    return MILESTONE_BUILT_MARK.format(num, k, m) if m > 1 else BUILT_MARK.format(num) if k == 1 else \
+        ROUND_BUILT_MARK.format(num, k)
 
 
 def round_base(n, ap):
     """where round k > 1 builds: (mode, branch, pull request, start). 'stack': onto the last round's pull request,
     still open, at a head the factory pushed; 'new': a branch agent/<dir>-r<k> from main, when the last round's was
     merged. Stop otherwise"""
-    k, d = ap["round"], ap["dir"]
+    k, d, m = ap["round"], ap["dir"], ap.get("milestone", 1)
+    step = step_name(ap)
     start, p, j = module_head(n)
     if p:
         if p.get("isCrossRepository") is not False or p["headRefName"] != j.get("branch"):
@@ -1727,20 +1897,20 @@ def round_base(n, ap):
         pushed = set().union(*(set(x.get("pushed", [])) for _, x in request_jobs(n)))
         if p["headRefOid"] not in pushed:
             raise Stop(f"{FACTORY_REPO}#{p['number']} has commits the factory did not push (its head is "
-                       f"{p['headRefOid'][:7]}): an operator decides before round {k} builds on them")
+                       f"{p['headRefOid'][:7]}): an operator decides before {step} builds on them")
         fetch_pr(FACTORY_REPO, p["number"])
         try:                                            # main merges in first (merge_main): find out before paying
             git("merge-tree", "--write-tree", "origin/main", p["headRefOid"], cwd=clone(FACTORY_REPO))
         except RuntimeError as e:
-            raise Stop(f"round {k}: main does not merge cleanly into {FACTORY_REPO}#{p['number']}'s branch "
+            raise Stop(f"{step}: main does not merge cleanly into {FACTORY_REPO}#{p['number']}'s branch "
                        f"({str(e)[-200:]}): an operator merges it by hand first")
         return "stack", p["headRefName"], p["number"], p["headRefOid"]
     if not j:
-        raise Stop(f"round {k}: no earlier round of this request has a pull request (in this Mac's records)")
+        raise Stop(f"{step}: no earlier round of this request has a pull request (in this Mac's records)")
     if (pr(FACTORY_REPO, j.get("pr")) or {}).get("state") != "MERGED":
-        raise Stop(f"round {k}: {FACTORY_REPO}#{j.get('pr')}, the last round's pull request, was closed without "
+        raise Stop(f"{step}: {FACTORY_REPO}#{j.get('pr')}, the last round's pull request, was closed without "
                    "merging")
-    return "new", f"agent/{d}-r{k}", None, "origin/main"
+    return "new", f"agent/{d}" + (f"-r{k}" if k > 1 else "") + (f"-m{m}" if m > 1 else ""), None, "origin/main"
 
 
 def reconcile_round(n, ap, a, job):
@@ -1756,25 +1926,26 @@ def reconcile_round(n, ap, a, job):
 
 def publish_round(n, ap, a, job):
     """round k > 1, pushed: a new branch gets its pull request; a stacked round is announced on the open one"""
-    k, br = ap["round"], job.get("branch")
+    k, m, br = ap["round"], ap.get("milestone", 1), job.get("branch")
     if job.get("mode") != "stack":
         open_pr(n, ap, br, job.get("body"), job.get("verdict"), a, job=job)
         return
-    num = job.get("pr")
-    fixes = sorted(labels_of(pr(FACTORY_REPO, num) or {}) & {f"fix-{i}" for i in range(1, FIX_TRIES + 1)})
-    if fixes:
-        label(FACTORY_REPO, "pr", num, a, remove=fixes)  # a new round: the fixer's tries start again
+    num, step, prev = job.get("pr"), step_name(ap), before_this(ap)
+    used = labels_of(pr(FACTORY_REPO, num) or {}) & ({f"fix-{i}" for i in range(1, FIX_TRIES + 1)} | {"review-fix"})
+    if used:                                            # new approved work: the fixer's tries and the review round
+        label(FACTORY_REPO, "pr", num, a, remove=sorted(used))      # start again
     body = pr_body(job.get("body"), n, ap, job.get("verdict"))
-    say(FACTORY_REPO, "pr", num, f"## Round {k}\n\n" + body, a, mark=ROUND_BUILT_MARK.format(num, k))
+    say(FACTORY_REPO, "pr", num, f"## {step[0].upper()}{step[1:]}\n\n" + body, a, mark=built_mark(num, k, m))
     edit = ["pr", "edit", str(num), "-R", FACTORY_REPO, "--body", postable(
-        f"*Round {k} of {FACTORY_REPO}#{n}; earlier rounds' accounts are in this pull request's comments.*\n\n" + body)]
+        f"*{step[0].upper()}{step[1:]} of {FACTORY_REPO}#{n}; earlier rounds' accounts are in this pull request's "
+        "comments.*\n\n" + body)]
     if a.dry_run:                                       # the description is this round's: what a reader judges
-        print(f"  (dry run) gh pr edit {num} --body (round {k}'s account)")
+        print(f"  (dry run) gh pr edit {num} --body ({step}'s account)")
     else:
         S.gh(*edit)
     label(FACTORY_REPO, "issue", n, a, add=["agent-building"])
-    say(FACTORY_REPO, "issue", n, f"Round {k} is on {FACTORY_REPO}#{num} (branch `{br}`), stacked onto round "
-        f"{k - 1}'s commits.", a, mark=ROUND_BUILT_MARK.format(num, k))
+    say(FACTORY_REPO, "issue", n, f"{step[0].upper()}{step[1:]} is on {FACTORY_REPO}#{num} (branch `{br}`), stacked "
+        f"onto {prev}'s commits.", a, mark=built_mark(num, k, m))
     job.set(phase="done")
 
 
@@ -1817,6 +1988,28 @@ def operator_here():
     return pol, acting(pol)
 
 
+def before_this(ap):
+    """what the module is as this build finds it: 'milestone 1 (voices)' or 'round 2'; None for the first build"""
+    k, m, ms = ap.get("round", 1), ap.get("milestone", 1), ap.get("milestones") or []
+    if m > 1:
+        return f"milestone {m - 1} ({ms[m - 2]['name']})"
+    return f"round {k - 1}" if k > 1 else None
+
+
+def milestone_brief(ap):
+    """the planner's and the builder's view of the spec's milestones (empty for a spec without)"""
+    ms, m = ap.get("milestones") or [], ap.get("milestone", 1)
+    if not ms:
+        return ""
+    rows = "".join(f"{i}. {x['name']}: {x['what']}" + (" (built)" if i < m else " (THIS ONE)" if i == m else " (later)")
+                   + ("; the maintainer listens after it" if x.get("listen") else "") + "\n"
+                   for i, x in enumerate(ms, 1))
+    return (f"\nThe spec's milestones, built one after another under its one approval:\n{rows}Build milestone {m} "
+            f"({ms[m - 1]['name']}) only. The check holds the module to the [[accept]] criteria due by milestone {m} "
+            "(spec.toml's header names it): an earlier milestone's must still pass; a later one's are not checked "
+            "yet, and their work is a later run's.\n")
+
+
 def make_plan(n, ap, a, job, recheck, start=None, branch=None, g=None):
     """the planner's plan for this spec: run once (twice at most), kept in the job, posted on the request. None when
     it cannot run now (the day's ceiling) or its run failed (the next tick tries again)"""
@@ -1830,20 +2023,20 @@ def make_plan(n, ap, a, job, recheck, start=None, branch=None, g=None):
         update_status(problem=why)
         print(f"  planner #{n}: {why}")
         return None
-    d, k = ap["dir"], ap.get("round", 1)
+    d, k, m, prev = ap["dir"], ap.get("round", 1), ap.get("milestone", 1), before_this(ap)
     job.set(spec=ap["sha"], dir=d, plan_spec=ap["sha"], plan_tries=tries + 1, phase="planning", request=n,
-            branch=branch or f"agent/{d}", repo=FACTORY_REPO, round=k)
+            branch=branch or f"agent/{d}", repo=FACTORY_REPO, round=k, milestone=m)
     box = HOME / "sandbox" / f"plan-{d}"
-    if k > 1 and start and not start.startswith("origin/"):
+    if prev and start and not start.startswith("origin/"):
         overlay(clone(FACTORY_REPO), start, d, box)     # a stacked round: main's rules, the PR's module
     else:
         export(clone(FACTORY_REPO), start or f"origin/{a.base}", box)
-    where = (f"\nRequest: #{n}, round {k}\nDirectory: modules/{d}/: the module as round {k - 1} left it, with round "
-             f"{k - 1}'s spec.toml and PLAN.md. Plan the changes that bring it to this spec: the spec is the whole "
-             "module after this round, not only what is new\n") if k > 1 else \
+    where = (f"\nRequest: #{n}, {step_name(ap)}\nDirectory: modules/{d}/: the module as {prev} left it, with {prev}'s "
+             "spec.toml and PLAN.md. Plan the changes that bring it to this spec: the spec is the whole module after "
+             "this round, not only what is new\n") if prev else \
         f"\nRequest: #{n}\nDirectory: modules/{d}/ (not there yet: the builder makes it)\n"
-    text, entry = agent("planner", fence("spec", ap["toml"]) + answers_fence(job) + where, box, f"issue-{n}",
-                        dock_tree(), recheck)
+    text, entry = agent("planner", fence("spec", ap["toml"]) + answers_fence(job) + where + milestone_brief(ap), box,
+                        f"issue-{n}", dock_tree(), recheck)
     if entry["outcome"] == "held":
         job.set(phase="held")
         raise Stop(entry["why"])
@@ -1864,9 +2057,10 @@ def make_plan(n, ap, a, job, recheck, start=None, branch=None, g=None):
     job.set(plan=text, phase="planned")
     if not a.spec:
         say(FACTORY_REPO, "issue", n, f"{text}\n\n---\n*The planner agent's plan for the approved spec" +
-            (f" of round {k}" if k > 1 else "") + " "
+            (f", {step_name(ap)}" if step_name(ap) else "") + " "
             f"(`{ap['sha'][:16]}`); the builder follows it, from `modules/{d}/PLAN.md`. It needs no approval: the spec "
-            "is the decision. To stop the build, add `needs-human`.*", a, mark=PLAN_MARK.format(ap["sha"][:16]))
+            "is the decision. To stop the build, add `needs-human`.*", a,
+            mark=PLAN_MARK.format(ap["sha"][:16] + (f" milestone={m}" if m > 1 else "")))
     return text
 
 
@@ -1905,23 +2099,39 @@ def do_builder(n, a):
             if ap2["sha"] != ap["sha"]:
                 raise Denied("the approved spec changed since this build was planned")
             return g2
-    d, k, branch = ap["dir"], ap.get("round", 1), f"agent/{ap['dir']}"
-    job = round_job(n, k) if not a.spec else Job(f"trial-{d}")
+    d, k, branch, m = ap["dir"], ap.get("round", 1), f"agent/{ap['dir']}", 1
+    if not a.spec and ap.get("milestones"):
+        st = milestone_step(n, ap, g)
+        if st["state"] == "done":
+            return
+        if st["state"] == "wait":
+            print(f"  builder #{n}: {step_name(ap, st['m'])} waits: {st['why']}")
+            return
+        if st["state"] in ("hold", "spent"):
+            post_hold(n, ap, st, a)
+            return
+        m = st["m"]
+        if st.get("lifted"):
+            label(FACTORY_REPO, "issue", n, a, remove=["next-milestone"])
+    ap = dict(ap, milestone=m)
+    first = k == 1 and m == 1                           # the module's first build: a new branch and pull request
+    step = step_name(ap)
+    job = round_job(n, k, m) if not a.spec else Job(f"trial-{d}")
     try:
-        if not a.spec and (reconcile_build(n, ap, a) if k == 1 else reconcile_round(n, ap, a, job)):
+        if not a.spec and (reconcile_build(n, ap, a) if first else reconcile_round(n, ap, a, job)):
             return
         if job.get("spec") and job.get("spec") != ap["sha"]:  # a new spec (approved again): its own attempts;
             job.d = {k: job.d[k] for k in ("wip", "answers_given", "pauses") if k in job.d}  # its answers, its work
         if job.get("phase") == "awaiting-input" and not a.spec:
             if resume(job, answerers(policy(), comments_api(n)), (g or {}).get("at"), a) is None:
                 return                                  # still waiting: nothing runs, nothing is spent
-        wt = HOME / "wt" / (f"build-{d}" if k == 1 else f"build-{d}-r{k}")
+        wt = HOME / "wt" / (f"build-{d}" + job.id[len(f"build-{n}"):])
         resumable = job.get("phase") in ("committed", "verified") and job.get("commit") and wt.exists() and \
             git("rev-parse", "HEAD", cwd=wt, check=False).strip() == job.get("commit")
         if not resumable:
             if job.get("attempts", 0) >= BUILD_TRIES:
                 raise Stop(f"the builder ran {BUILD_TRIES} times for this spec without a result")
-            if k == 1:
+            if first:
                 mode, num, start = "first", None, f"origin/{a.base}"
             else:                                       # before the planner: a round that cannot build costs nothing
                 mode, branch, num, start = round_base(n, ap)
@@ -1934,24 +2144,25 @@ def do_builder(n, a):
                 print(f"  builder #{n}: {why}")
                 return
             job.set(spec=ap["sha"], dir=d, attempts=job.get("attempts", 0) + 1, phase="building", request=n,
-                    branch=branch, repo=FACTORY_REPO, round=k, mode=mode, start=start, stack_pr=num)
+                    branch=branch, repo=FACTORY_REPO, round=k, milestone=m, mode=mode, start=start, stack_pr=num)
             clone(FACTORY_REPO)
-            wt = worktree(FACTORY_REPO, wt.name, start, branch if k == 1 else None)     # a later round: detached
+            wt = worktree(FACTORY_REPO, wt.name, start, branch if first else None)     # a later round: detached
             if mode == "stack":
                 merge_main(wt, k)
-            if k == 1 and (wt / "modules" / d).exists():
+            if first and (wt / "modules" / d).exists():
                 raise Stop(f"modules/{d} exists on {a.base} already")
-            if k > 1 and not (wt / "modules" / d).is_dir():
-                raise Stop(f"round {k}: modules/{d} is not where round {k - 1} left it ({start})")
+            if not first and not (wt / "modules" / d).is_dir():
+                raise Stop(f"{step}: modules/{d} is not where the last round left it ({start})")
             job.set(old_version=cfg_version(wt / "modules" / d) if mode == "new" else None)
-            spec_text = spec_file(ap["toml"], ap["origin"])
+            spec_text = spec_file(ap["toml"], ap["origin"], milestones.header(ap["data"], m))
             (wt / "modules" / d).mkdir(parents=True, exist_ok=True)
             (wt / "modules" / d / "spec.toml").write_text(spec_text)
             (wt / "modules" / d / "PLAN.md").write_text(plan.rstrip() + "\n")
             git("add", f"modules/{d}/spec.toml", f"modules/{d}/PLAN.md", cwd=wt)
             trail = {"Factory-Request": f"{FACTORY_REPO}#{n}", "Factory-Spec": ap["sha"], "Factory-Role": "builder",
-                     "Factory-Attempt": str(job.get("attempts")), **({"Factory-Round": str(k)} if k > 1 else {})}
-            spec_sha = commit(wt, f"{d}: " + (f"round {k}: " if k > 1 else "") + "the approved spec and its plan", "",
+                     "Factory-Attempt": str(job.get("attempts")), **({"Factory-Round": str(k)} if k > 1 else {}),
+                     **({"Factory-Milestone": f"{m} of {len(ap['milestones'])}"} if ap.get("milestones") else {})}
+            spec_sha = commit(wt, f"{d}: " + (f"{step}: " if step else "") + "the approved spec and its plan", "",
                               trail)
             dock = dock_tree()
             box = HOME / "sandbox" / f"build-{d}"
@@ -1960,16 +2171,17 @@ def do_builder(n, a):
             before = manifest(box)
             job.set(trusted=trusted_head())
             earlier = job.get("notes")
+            prev = before_this(ap)
             text, entry = agent("builder", fence("spec", ap["toml"]) + fence("plan", plan) + answers_fence(job) +
                                 (fence("previous attempt", earlier) if earlier else "") +
                                 (f"\nRequest: {FACTORY_REPO}#{n}\nDirectory: modules/{d}/ (spec.toml and PLAN.md are "
-                                 "there, as the dispatcher wrote them: do not change either)\n" if k == 1 else
-                                 f"\nRequest: {FACTORY_REPO}#{n}, round {k}\nDirectory: modules/{d}/: the module as "
-                                 f"round {k - 1} left it, with this round's spec.toml and PLAN.md (as the dispatcher "
+                                 "there, as the dispatcher wrote them: do not change either)\n" if first else
+                                 f"\nRequest: {FACTORY_REPO}#{n}, {step}\nDirectory: modules/{d}/: the module as "
+                                 f"{prev} left it, with this round's spec.toml and PLAN.md (as the dispatcher "
                                  "wrote them: do not change either). Change the module to meet this spec, which is "
                                  "the whole module after this round" +
-                                 (f"; round {k - 1} is merged, so raise `version` in module.cfg"
-                                  if mode == "new" else "") + "\n"), box,
+                                 (f"; {prev} is merged, so raise `version` in module.cfg"
+                                  if mode == "new" else "") + "\n") + milestone_brief(ap), box,
                                 f"issue-{n}", dock, recheck, module=d)
             job.set(notes=attempt_notes(box, job.get("attempts"), entry))
             if entry["outcome"] == "held":
@@ -2000,12 +2212,12 @@ def do_builder(n, a):
                 raise Stop("the builder's work broke the factory's rules, so nothing was published:\n\n" +
                            "\n".join(f"- {b}" for b in bad[:20]))
             if not import_module(box, wt, d):
-                raise Stop("the builder left no module files" if k == 1 else f"round {k}: the builder changed nothing")
+                raise Stop("the builder left no module files" if first else f"{step}: the builder changed nothing")
             if job.get("mode") == "new" and cfg_version(wt / "modules" / d) == job.get("old_version"):
-                raise Stop(f"round {k} changes a module that is in main, but module.cfg's version is still "
+                raise Stop(f"{step} changes a module that is in main, but module.cfg's version is still "
                            f"{job.get('old_version')}: a released module's change needs a new version")
             title = next((ln.lstrip("# ").strip() for ln in text.splitlines() if ln.startswith("## ")),
-                         f"{d}: " + ("new module" if k == 1 else f"round {k}"))
+                         f"{d}: " + ("new module" if first else step))
             c = commit(wt, title[:72], "Built by the builder agent; the pull request has its account.", trail)
             job.set(phase="committed", commit=c, body=text)
         if job.get("phase") != "verified":
@@ -2023,7 +2235,7 @@ def do_builder(n, a):
                 **({"pr": job.get("stack_pr")} if job.get("mode") == "stack" else {}))
         git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt)  # never forced: a stacked round fast-forwards
         job.set(phase="pushed")
-        if k == 1:
+        if first:
             open_pr(n, ap, branch, job.get("body"), verdict, a)
         else:
             publish_round(n, ap, a, job)
@@ -2031,7 +2243,7 @@ def do_builder(n, a):
         if a.spec:
             print(f"  trial: {e}")
             return
-        stop(FACTORY_REPO, "issue", n, a, str(e), f"build-{n}-{ap['sha'][:12]}")
+        stop(FACTORY_REPO, "issue", n, a, str(e), f"{job.id}-{ap['sha'][:12]}")
 
 
 def own_job(p):

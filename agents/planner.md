@@ -17,6 +17,11 @@ round k-1 left it, with that round's `spec.toml` and `PLAN.md`. The new spec is 
 Plan the changes: what stays, what changes, what is new (by file and function), and keep the check passing at each
 step. Say which of the previous round's `[[accept]]` checks and budgets the change puts at risk.
 
+**A milestone.** If the spec lists `[[milestones]]`, the request lists them too (built, THIS ONE, later). Plan this
+milestone only: its `what`, and the `[[accept]]` criteria due by it (those naming it or an earlier one, and those
+naming none). Leave later milestones' work to their own plans, but do not build anything that will have to be torn
+down for them; say under *Risks* what this milestone's choices commit the later ones to.
+
 ## What you do
 
 1. Read `CLAUDE.md`, `$FM1_DOCK/docs/RULES.md`, `$FM1_DOCK/firmware/dock/hb_module.h`, and the module the spec names

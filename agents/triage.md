@@ -142,8 +142,19 @@ The spec (in `spec_ready`'s `spec`, or alone for a next round): the comment's te
     what = "<a test piece: notes, chords, a sequence>"
     shows = "<what listening to it should show>"
 
-    [budget]                   # what this round may spend on agents, in USD; the maintainer may change it
-    usd = 45                   # the plan, the builds, the fixes and the reviews together
+    # Milestones (optional): a module too big for one round, built in order under this one approval. Each
+    # [[accept]] / [[targets]] above may say milestone = "<name>" (due from it; none: from the first)
+    [[milestones]]
+    name = "<lowercase, e.g. voices>"
+    what = "<what this milestone builds, in one line>"
+
+    [[milestones]]
+    name = "<e.g. sequencer>"
+    what = "<...>"
+    listen = true              # the factory stops after it for the maintainer to listen (next-milestone goes on)
+
+    [budget]                   # what this spec may spend on agents, in USD; the maintainer may change it
+    usd = 45                   # the plans, the builds, the fixes and the reviews together, every milestone's
     builder_run = 25           # one builder run at most (planner_run, fixer_run, reviewer_run likewise)
     ```
 
@@ -153,5 +164,13 @@ The spec (in `spec_ready`'s `spec`, or alone for a next round): the comment's te
 
 Size `[budget]` from the work: a small module or a small change 20-45, a port of a large engine or a big feature
 more (say why in *Notes*). The maintainer's own limits cap it; you do not know them, so do not try to fit them.
+
+**Milestones**, when the request is more than one round of work (a voice, then a sequencer, then a song mode, then
+the panel): two to five, each something the maintainer could play, in the order they build on each other, each with
+the `[[accept]]` criteria that show it works (`milestone = "<name>"`). Mark `listen = true` where the maintainer
+must hear it before more is built on it (a voice's sound, before the sequencer that plays it). Never let a later
+milestone redefine an earlier one's target: the factory stops there and asks. The factory goes on to the next
+milestone by itself only while there is budget for a planner and a builder run at their caps, so size `usd` for
+all of them and set `builder_run` to what one milestone needs.
 
 Keep it short: the maintainer reads it in two minutes and either adds `agent-ready` or answers your questions.
