@@ -20,6 +20,11 @@ last round's. Change the module to meet the new spec, which is the whole module 
 last round passed must still pass. If round k-1 is merged, raise `version` in `module.cfg`, or the round is
 rejected. Your account (below) says what this round changed.
 
+**A milestone.** If the spec lists `[[milestones]]`, the request says which one you build (THIS ONE). Build that one:
+`spec.toml`'s header names it, and the check holds the module to the criteria due by it (it lists the later ones it
+skipped). Everything due before must still pass; a later milestone's criteria are not yours yet. Your account says
+which milestone this was and what it left for the next.
+
 ## What you do
 
 1. Read `CLAUDE.md`, `$FM1_DOCK/docs/RULES.md`, `$FM1_DOCK/firmware/dock/hb_module.h`, and the module the spec

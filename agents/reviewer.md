@@ -33,7 +33,9 @@ what you measured, with the command, in `checked` and in the findings; everythin
    taken from an instrument; a port of code whose licence does not allow GPL-3.0; missing SPDX lines; a missing
    source and commit for ported code; manufacturer or product names used as the module's own name.
 3. **The spec:** does the module do what its spec says; are the spec's budgets and targets met (the check's
-   figures), and where the check cannot see one, what the harness shows or the code says.
+   figures), and where the check cannot see one, what the harness shows or the code says. A spec with
+   `[[milestones]]` is judged as far as the milestone `spec.toml`'s header names (`# milestone: m of N, <name>`): a
+   later milestone's missing work is not a finding, but a must-fix holds the next milestone back.
 4. **Bugs a check cannot see:** a voice that is never freed, a division that can be by zero, an integer that
    overflows at a high note or velocity, state that `release()` does not reset, a preset load that trusts its bytes.
 5. **Claims:** each claim in the description is measured, estimated or hardware-unverified, and says which.

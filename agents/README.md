@@ -216,6 +216,35 @@ you want, then add `next-round` (an operator's label, like the others):
    is `build-<n>-r<k>` (round 1's stays `build-<n>`). A round's budget is its own: round 1's spending does not count
    against round 2's.
 
+## Milestones: one approval, several rounds
+
+A spec may list its rounds in order, as `[[milestones]]` (`name`, `what`, and `listen = true` where the maintainer
+wants to stop and listen), with one `[budget]` for all of them. Each `[[accept]]` and `[[targets]]` may say which
+milestone it is due from (`milestone = "<name>"`; none: the first). `tools/milestones.py` has the rules; a spec they
+reject stops before any agent (`needs-human`, and why). The operator approves the whole spec once, with `agent-ready`:
+the approval is bound to its SHA-256, like any spec's, and an edit lapses it for every milestone not yet built.
+
+1. **Milestone 1** is planned and built like round 1. The dispatcher writes `# milestone: 1 of N, <name>` into
+   `spec.toml`'s header (outside the approved TOML and its hash); the check (here and in CI) holds the module to the
+   criteria due by that milestone, and says which later ones it did not check yet.
+2. **Each next milestone** is planned and built onto the same pull request, stacked as a round is, **without a new
+   approval**, once all of these hold on the PR's head: the check is green, the reviewer has reviewed it, no review
+   round is under way, and the review has no must-fix open. The spec's budget must still hold a planner and a
+   builder run at their caps (set `planner_run` and `builder_run` in `[budget]` to reach further). The planner and the
+   builder get the list (built, this one, later) and build this milestone only; everything due before must still pass.
+3. **It stops and says why** on the request, once, after a milestone marked `listen`, before a milestone whose
+   criterion redefines one of an earlier milestone's (the same `what`, other values), and while a must-fix is open
+   after the review round. **An operator's `next-milestone`**, added after that comment, lets it go on (the
+   dispatcher takes the label off); a label from before, or anyone else's, does not. `needs-human` or a red check
+   holds it as any build. A spent budget is a stop no label lifts: comment and add `next-round` for a new spec.
+4. Each milestone gets its own fixer tries and its own review round (`fix-N` and `review-fix` are cleared when it
+   is built). Commits carry `Factory-Milestone: m of N`; its job is `build-<n>-m<m>` (`build-<n>-r<k>-m<m>` in a later
+   round). If the maintainer merged the pull request at a stop, the next milestone gets a branch `agent/<dir>-m<m>`
+   and a new draft PR, with a raised `version`, as a round does.
+
+A round that only fixes findings needs no approval: the review round (below) and CI's fixer run under the approval
+of the work they fix, each milestone's included.
+
 ## The review round: findings become one fixer run
 
 The reviewer measures before it judges: it may run the factory's own `check_module.py` and `hbsim.py` (this
@@ -227,7 +256,8 @@ decision). A review in plain Markdown is posted as it is and starts nothing; JSO
 (the status shows why).
 
 On a factory job's own pull request, a review with a must fix, a should fix or a question starts **the review
-round**, once per pull request (the label `review-fix`, added before anything is asked or run):
+round**, once per pull request and round or milestone (the label `review-fix`, added before anything is asked or
+run, cleared when the next round or milestone is built onto the PR):
 
 1. The review's questions (the first three) are asked on the pull request, as clarification questions: answers from
    operators and named answerers only, `defaults` takes the recommended ones, `awaiting-input` on the request. No
