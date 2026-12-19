@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# KITBOX's kit piece (milestone 1: the voices built so far): every built GM note at velocity 127 and then 60,
+# 600 ms apart, first with every voice on its 808 setting, then on 909 (CC 16 selects, CC 24 switches)
+0 phase lead
+100 cc 16 0
+110 cc 24 0
+120 cc 16 2
+130 cc 24 0
+140 cc 16 3
+150 cc 24 0
+160 cc 16 7
+170 cc 24 0
+180 cc 16 8
+190 cc 24 0
+500 phase k808
+500 on 35 127
+1100 on 35 60
+1700 on 36 127
+2300 on 36 60
+2900 on 38 127
+3500 on 38 60
+4100 on 40 127
+4700 on 40 60
+5300 on 39 127
+5900 on 39 60
+6500 on 42 127
+7100 on 42 60
+7700 on 44 127
+8300 on 44 60
+8900 on 46 127
+9500 on 46 60
+10100 on 42 127
+11000 cc 16 0
+11010 cc 24 127
+11020 cc 16 2
+11030 cc 24 127
+11040 cc 16 3
+11050 cc 24 127
+11060 cc 16 7
+11070 cc 24 127
+11080 cc 16 8
+11090 cc 24 127
+11500 phase k909
+11500 on 35 127
+12100 on 35 60
+12700 on 36 127
+13300 on 36 60
+13900 on 38 127
+14500 on 38 60
+15100 on 40 127
+15700 on 40 60
+16300 on 39 127
+16900 on 39 60
+17500 on 42 127
+18100 on 42 60
+18700 on 44 127
+19300 on 44 60
+19900 on 46 127
+20500 on 46 60
+21100 on 42 127
+21700 phase tail
+24000 end
