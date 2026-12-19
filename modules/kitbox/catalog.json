@@ -1,0 +1,16 @@
+{
+  "title": "KITBOX",
+  "module": "KITBOX",
+  "by": "Joakim Eriksson",
+  "author_url": "https://github.com/joakimeriksson",
+  "license": "GPL-3.0-only; its engine's layout from fm1-dock's ROBODRUMS (GPL-3.0-only)",
+  "voices": "11 drum voices (5 in this build: kick, snare, clap, closed and open hat)",
+  "description": "An 808 and 909 style drum machine, every voice synthesized: kick, snare, clap and hats in this build, each switchable between the two machines' sounds.",
+  "more": "Played from MIDI on the General MIDI drum notes (36 kick, 38 snare, 39 clap, 42 and 46 hats; a closed hat chokes the open one) or from the black keys, which glow for each voice and light while it sounds. CC 16 picks a voice, CC 20 to 23 set its tune, decay, tone and level, CC 24 its 808 or 909 way. The 808 kick is a pinged resonator, the 909 kick a swept, driven sine; the hats are six squares at the 808's pitches, band-passed. Integer DSP, no samples. Toms, rim, cowbell, cymbal, the kits and the step sequencer come in later versions.",
+  "save": "Nothing is saved yet in this build: a voice's edits last until the module is switched away. Saving the patterns and the kit comes in a later version.",
+  "tags": ["drums", "vintage"],
+  "kind": "analog",
+  "accent": "#ff7a1a",
+  "alt": "KITBOX's screen: the selected voice and its 808 or 909 way, and its TUNE, DECAY, TONE and LEVEL",
+  "links": [{"label": "source", "url": "https://github.com/joakimeriksson/fm1-dock-mf/tree/main/modules/kitbox"}]
+}
