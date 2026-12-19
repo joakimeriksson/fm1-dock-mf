@@ -35,9 +35,11 @@ Exit 1 if any module fails a check. The checks:
   5. its spec        with modules/NAME/spec.toml: its [budgets] (RAM, .dock size, worst block in fm1-emu) and each
                        [[accept]] (kind pitch: a held note's fundamental within cents of hz; kind level: its peak
                        within db of peak_dbfs; kind measure: the spec's own harness script, and one of MEASURES in one
-                       of its phases, against want and tol, or min and max), each in a harness run of its own. config/sessions.json applies to fm1-dock's
-                       own modules only. report.json records provenance (commits, fm1-live, toolchain, harness) and a
-                       SHA-256 of every file the check made.
+                       of its phases, against want and tol, or min and max), each in a harness run of its own.
+                       config/sessions.json applies to fm1-dock's own modules only; a spec's [session] (note, chord,
+                       key) names the notes 3 and 4 play instead of C4, C3-B4 and panel key 12, for a drum machine,
+                       and changes no check. report.json records provenance (commits, fm1-live, toolchain, harness)
+                       and a SHA-256 of every file the check made.
   6. its card         with modules/NAME/catalog.json: the card fm1-dock's module page shows when the module ships
                        there (docs/catalog.md): its fields, and lengths like the page's other cards'. A factory module
                        without one gets a warning: it cannot ship to fm1-dock.
@@ -219,10 +221,15 @@ def check_module(name, out_root, emu=True, baseline=None, dock=False):
               f".ram_text {size['ram_text']} B (hbmod checked their limits)")
 
     # config/sessions.json is for fm1-dock's own modules, by name: a module made here (or anywhere else) gets the
-    # standard session, whatever it is called
+    # standard session, whatever it is called, with the notes its approved spec's [session] names, if it names any
     session = json.loads(SESSIONS.read_text()).get(name, {}) if SESSIONS.exists() and \
         mdir.parent == DOCK / "modules" else {}
     spec = read_spec(mdir, rep)
+    if not session and spec is not None:
+        session = spec_session(spec)
+        if session:
+            rep.d["session"] = session["why"]
+            print(f"  session: {session['why']}")
     # 2 and 3. runs safely and behaves, on this computer (sdk/host/hb_host_sim.c)
     if h["flags"] & NOT_PLAYED:
         rep.d["sim"] = "skipped: not a synth (effects run through fm1-dock's tests/fx_host.c, not yet here)"
@@ -356,6 +363,9 @@ def read_spec(mdir, rep):
         why = measure_problem(a) if a.get("kind") == "measure" else None
         if why:
             rep.check("spec", False, f"[[accept]] {i + 1} ({a.get('what') or 'measure'}): {why}")
+    why = session_problem(spec)
+    if why:
+        rep.check("spec", False, why)
     try:
         spec["_now"] = milestones.now(spec, f.read_text())
     except ValueError as e:
@@ -454,6 +464,82 @@ def measure_problem(a):
     if "state" in a and a["state"] not in (0, 1, 2):
         return "state: 0, 1 or 2"
     return None
+
+
+SESSION_KEYS = {"note", "chord", "key", "why"}
+NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+
+def note_name(n):
+    return f"{NOTE_NAMES[n % 12]}{n // 12 - 1}"
+
+
+def session_problem(spec):
+    """why a spec's [session] cannot be used, or None (also when it has none). A [session] names the notes the
+    standard tests play, for a module whose notes are not a keyboard's (a drum machine on the GM map): note (the
+    single note, and the one held under CC64; MIDI C4 otherwise), chord (1 to 8 notes; C3 to B4 in the harness,
+    C E G in fm1-emu otherwise) and key (the panel key fm1-emu plays, 0 = F3 .. 26 = G5; 12, F4, otherwise). It
+    changes which notes are played, never which checks run or what they must find"""
+    s = spec.get("session")
+    if s is None:
+        return None
+    if not isinstance(s, dict) or not s or set(s) - SESSION_KEYS:
+        return f"[session]: {', '.join(sorted(SESSION_KEYS))} only (it picks the notes the standard tests play)"
+    note = lambda v: isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 127
+    if "note" in s and not note(s["note"]):
+        return "[session] note: a MIDI note, 0-127"
+    if "chord" in s and not (isinstance(s["chord"], list) and 1 <= len(s["chord"]) <= 8
+                             and all(note(v) for v in s["chord"]) and len(set(s["chord"])) == len(s["chord"])):
+        return "[session] chord: 1 to 8 different MIDI notes"
+    if "key" in s and not (isinstance(s["key"], int) and not isinstance(s["key"], bool) and 0 <= s["key"] <= 26):
+        return "[session] key: a panel key, 0 (F3) to 26 (G5)"
+    if "why" in s and not isinstance(s["why"], str):
+        return "[session] why: text"
+    if not set(s) & {"note", "chord", "key"}:
+        return "[session]: note, chord or key"
+    return None
+
+
+def behaviour_for(s):
+    """sdk/scripts/behaviour.txt with a [session]'s notes: the note phase's and the sustain phase's note, and the
+    chord8 phase's chord; every phase, time and other line as it is"""
+    note, chord, out, phase, struck = s.get("note"), s.get("chord"), [], None, False
+    for line in hbsim.SCRIPT.read_text().splitlines():
+        f = line.split()
+        if len(f) >= 3 and f[1] == "phase":
+            phase = f[2]
+        elif len(f) >= 3 and f[1] in ("on", "off") and note is not None and phase in ("note", "sustain", "sustained"):
+            line = " ".join([f[0], f[1], str(note), *f[3:]])
+        elif len(f) >= 3 and f[1] == "on" and chord and phase == "chord8":
+            if struck:
+                continue
+            struck = True
+            out += [f"{int(f[0]) + 10 * i} on {v} {f[3] if len(f) > 3 else 100}" for i, v in enumerate(chord)]
+            continue
+        out.append(line)
+    return "# sdk/scripts/behaviour.txt with the spec's [session] notes (tools/check_module.py writes this)\n" + \
+        "\n".join(out) + "\n"
+
+
+def play_for(s):
+    """the fm1-emu session (FM1_BENCH_KEYS, as PLAY) with a [session]'s panel key, note and chord"""
+    key, note, chord = s.get("key", 12), s.get("note", 60), s.get("chord") or [60, 64, 67]
+    return ",".join([f"1500:{14 + key}@100", f"2300:{14 + key}^", f"2600:m90{note:02x}64", f"3400:m80{note:02x}00"]
+                    + [f"{3800 + 10 * i}:m90{v:02x}64" for i, v in enumerate(chord)]
+                    + [f"{4600 + 10 * i}:m80{v:02x}00" for i, v in enumerate(chord)])
+
+
+def spec_session(spec):
+    """the check's session from a spec's [session], or {} (none, or one that does not fit: read_spec fails it)"""
+    s = (spec or {}).get("session")
+    if not s or session_problem(spec):
+        return {}
+    said = ", ".join(x for x in (f"note {s['note']}" if "note" in s else "",
+                                 "chord " + " ".join(map(str, s["chord"])) if "chord" in s else "",
+                                 f"panel key {s['key']}" if "key" in s else "") if x)
+    return {"behaviour": behaviour_for(s), "play": play_for(s), "note": s.get("note", 60), "chord": s.get("chord")
+            or list(range(8)),
+            "why": f"the spec's [session] ({said})" + (f": {s['why']}" if s.get("why") else "")}
 
 
 def check_measures(mdir, out, rep, items, session):
@@ -728,7 +814,11 @@ UB_FAILS = {"nan-or-overflow-to-int", "out-of-bounds", "null", "division", "misa
 
 
 def check_sim(mdir, out, rep, session):
-    r = hbsim.run(mdir, out=out / "sim", packs=session.get("packs", ()))
+    script = hbsim.SCRIPT
+    if session.get("behaviour"):
+        script = out / "session-behaviour.txt"
+        script.write_text(session["behaviour"])
+    r = hbsim.run(mdir, script, out=out / "sim", packs=session.get("packs", ()))
     if not rep.check("sim build", r["built"], "the module's sources with sdk/host/hb_host_sim.c, ASan and UBSan"
                      if r["built"] else f"does not build on this computer (see {r['log']})"):
         return
@@ -774,7 +864,7 @@ def check_sim(mdir, out, rep, session):
                            "steal": win("steal", 0.4, 1.9), "steal_release": tail("steal_release")})
     rep.d["sim_levels"] = {k: {"peak_dbfs": round(dbfs(p), 1), "rms_dbfs": round(dbfs(q), 1)} for k, (p, q) in lv.items()}
     sounds = lambda k: lv[k][0] >= SOUNDS
-    rep.check("a note sounds", sounds("note"), f"MIDI C4: peak {dbfs(lv['note'][0]):.1f} dBFS")
+    rep.check("a note sounds", sounds("note"), f"MIDI {note_name(session.get('note', 60))}: peak {dbfs(lv['note'][0]):.1f} dBFS")
     end = lambda n: phases[n]["end_ms"] / 1000
     dcs = []
 
@@ -786,7 +876,7 @@ def check_sim(mdir, out, rep, session):
     rep.check("sustain holds", sounds("sustained"), f"{dbfs(lv['sustained'][0]):.1f} dBFS with CC64 down after the "
               "note off" + ("" if sounds("sustained") else ": CC64 ignored"), warn=True)
     let_go("silent after sustain", "sustain_release", "CC64 up", "a note stuck under the pedal")
-    rep.check("a chord sounds", sounds("chord8"), f"eight notes: peak {dbfs(lv['chord8'][0]):.1f} dBFS")
+    rep.check("a chord sounds", sounds("chord8"), f"{len(session.get('chord', range(8)))} notes: peak {dbfs(lv['chord8'][0]):.1f} dBFS")
     ok, why, dc = stops(r["wav"], end("all_off"))
     rep.check("all notes off", ok, f"{why}, 3.5-4 s after CC123" + ("" if ok else
               ": CC123 ignored (the host leaves it to the module)"), warn=True)

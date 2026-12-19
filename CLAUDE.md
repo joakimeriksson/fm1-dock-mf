@@ -64,7 +64,10 @@ What it checks:
    onset is good to about one period of its note (a C2's is 15 ms): the mean spacing of N steps to a period / (N - 1),
    the jitter to a period, so time steps on a high note or a click where the jitter matters. A spec with
    `[[milestones]]` (built in order under one approval, `tools/milestones.py`) is held to the criteria due by the
-   milestone `spec.toml`'s header names (`# milestone: 2 of 4, kit`), every one when it names none.
+   milestone `spec.toml`'s header names (`# milestone: 2 of 4, kit`), every one when it names none. A spec's
+   `[session]` names the notes levels 3 and 4 play for a module whose notes are not a keyboard's (a drum machine:
+   `note`, `chord`, the panel `key`); every check and threshold stays, and `config/sessions.json` is for fm1-dock's
+   own modules only.
 
 6. **Has its card.** `catalog.json` beside the module: its card on fm1-dock's module page (`docs/catalog.md`), with
    lengths like the page's other cards. A factory module without one gets a warning: it cannot ship to fm1-dock.
