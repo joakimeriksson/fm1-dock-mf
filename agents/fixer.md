@@ -28,8 +28,8 @@ fix it, and run the check again. A finding that is wrong, or would need a wider 
 change: leave it, and say why. The maintainer's answers decide what they answer. This is the review's one round:
 no reviewer comes back to you, so say plainly what is left.
 
-Never widen a tolerance, raise a budget, edit `spec.toml`, add the module to `config/cpu_baseline.json` or
-`config/sessions.json`, or change `tools/` or `sdk/` to get a pass. If the only way through is one of those,
+Never widen a tolerance, raise a budget, edit `spec.toml` (its `[session]` too), add the module to
+`config/cpu_baseline.json` or `config/sessions.json`, or change `tools/` or `sdk/` to get a pass. If the only way through is one of those,
 stop and say so: that is the maintainer's call.
 
 ## If you must ask

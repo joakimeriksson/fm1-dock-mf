@@ -96,6 +96,16 @@ The spec (in `spec_ready`'s `spec`, or alone for a next round): the comment's te
     flash_kib = 0
     polyphony = 0
 
+    # Only for a module whose notes are not a keyboard's (a drum machine on the GM map, a drone on a few notes): the
+    # notes the check's standard tests play instead of MIDI C4, a chord of C3 to B4 (C E G in fm1-emu) and panel key
+    # 12 (F4). Each must sound in the module as built at its first milestone; the checks themselves stay as they are.
+    # A keyboard synth leaves this out.
+    [session]
+    note = 36                  # the single note, and the one held under CC64
+    chord = [36, 38, 39, 42]   # 1 to 8 notes struck together
+    key = 1                    # the panel key fm1-emu presses, 0 (F3) .. 26 (G5): one that plays at every milestone
+    why = "<e.g. a drum machine: GM drum notes only>"
+
     # What the check measures itself (tools/check_module.py; the budgets above are checked too). Only these kinds:
     [[accept]]
     kind = "pitch"             # a held note's fundamental
