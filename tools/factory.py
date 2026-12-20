@@ -2120,6 +2120,8 @@ def do_builder(n, a):
         if not a.spec and (reconcile_build(n, ap, a) if first else reconcile_round(n, ap, a, job)):
             return
         if job.get("spec") and job.get("spec") != ap["sha"]:  # a new spec (approved again): its own attempts;
+            if job.get("phase") == "awaiting-input":      # the old spec's questions: the new one is planned afresh
+                no_longer_asking(job.id, n, a)
             job.d = {k: job.d[k] for k in ("wip", "answers_given", "pauses") if k in job.d}  # its answers, its work
         if job.get("phase") == "awaiting-input" and not a.spec:
             if resume(job, answerers(policy(), comments_api(n)), (g or {}).get("at"), a) is None:
@@ -2526,14 +2528,19 @@ def drop_stale_rounds(n, sha0, a):
         if f.stem == f"rfix-{n}-{sha0[:12]}" or j.get("phase") in RFIX_DONE:
             continue
         j.set(phase="stale")
-        waiting(j.id)
         if not j.get("ran") and "review-fix" in labels_of(pr(FACTORY_REPO, n) or {}):
             label(FACTORY_REPO, "pr", n, a, remove=["review-fix"])
-        req = j.get("request")
-        if req and "awaiting-input" in labels_of(issue(req) or {}) and not any(
-                Job(x.stem).get("phase") == "awaiting-input" and Job(x.stem).get("request") == req
-                for x in (HOME / "jobs").glob("*.json")):
-            label(FACTORY_REPO, "issue", req, a, remove=["awaiting-input"])
+        no_longer_asking(j.id, j.get("request"), a)
+
+
+def no_longer_asking(jid, req, a):
+    """job jid's questions will not be answered (its round is stale, its spec approved again): off the status page,
+    and request req's awaiting-input label goes unless another of its jobs still asks"""
+    waiting(jid)
+    if req and "awaiting-input" in labels_of(issue(req) or {}) and not any(
+            x.stem != jid and Job(x.stem).get("phase") == "awaiting-input" and Job(x.stem).get("request") == req
+            for x in (HOME / "jobs").glob("*.json")):
+        label(FACTORY_REPO, "issue", req, a, remove=["awaiting-input"])
 
 
 def do_reviewer(item, a):
