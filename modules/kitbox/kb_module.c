@@ -4,8 +4,9 @@
  * rd_module.c (GPL-3.0-only, fm1-dock).
  *
  * This version (milestone 1 of 5, "voices"): kick (808 and 909), snare, clap, closed and open hat with the choke.
- *   Black keys     1 kick, 3 snare, 5 clap, 8 closed hat, 10 open hat: each strikes its voice (and shows it on
- *                  the screen); 13 15 17 20 22 25 (cymbal, toms, rim, cowbell) come with milestone 2
+ *   Black keys     1 kick, 3 snare, 5 clap, 8 closed hat, 10 open hat: each strikes and selects its voice (the
+ *                  screen and CC 20-24 edit it); they glow, the selected one is lit; 13 15 17 20 22 25 (cymbal,
+ *                  toms, rim, cowbell) stay dark until milestone 2
  * MIDI, any channel: GM drums 35/36 kick, 38/40 snare, 39 clap, 42/44 closed hat, 46 open hat (42 chokes 46);
  * note off ignored; velocity sets the level linearly. CC 7 volume, CC 16 selects a voice (0-10: kick, rim, snare,
  * clap, LT, MT, HT, CH, OH, cym, cow), CC 20-23 its tune, decay, tone, level, CC 24 its 808 (<64) / 909 switch,
@@ -91,10 +92,11 @@ static void set_led(uint32_t id, uint32_t on)
 }
 static void leds(void)
 {
-    uint32_t i, snd = kb_sounding(&kb);
+    uint32_t i;
+    /* the spec's panel: every built voice's key glows, the selected one is lit (docs/panel.md) */
     for (i = 0; i < N_BLACK; i++) {
         uint32_t ins = BLACK_INS[i];
-        set_led(HB_LED_KEY(BLACK_KEY[i]), !(KB_BUILT >> ins & 1u) ? 0u : (snd >> ins & 1u) ? 1u : 2u);
+        set_led(HB_LED_KEY(BLACK_KEY[i]), !(KB_BUILT >> ins & 1u) ? 0u : ins == sel ? 1u : 2u);
     }
 }
 static void draw(uint32_t full)
