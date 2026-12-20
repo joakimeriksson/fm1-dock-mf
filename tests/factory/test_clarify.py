@@ -358,6 +358,35 @@ class Production(Base):
         self.assertIn("half.c", " ".join(self.w.files_of(F, "agent/tiny")))
         self.assertNotIn("awaiting-input", self.w.dock_issue(7)["labels"])
 
+    def test_a_spec_approved_again_is_no_longer_asked_about(self):
+        """questions on the old spec, then a new spec approved: the build plans afresh, and neither the status page
+        nor the issue's label still says it waits"""
+        n = {"k": 0}
+
+        def builder(box, prompt):
+            n["k"] += 1
+            if n["k"] == 1:
+                return {"result": json.dumps({"status": "needs_input", "questions": [
+                    q("range", "The spec says 440 Hz and A3; which is the reference?")]}), "total_cost_usd": 1}, "ok"
+            return builder_writes(GOOD)(box, prompt)
+        self.w.agents["builder"] = builder
+        self.build()
+        self.build()                                                    # still unanswered: the page says so
+        self.assertIn("build-7", factory.read_status().get("awaiting") or {})
+        self.assertIn("awaiting-input", self.w.dock_issue(7)["labels"])
+        spec = self.w.dock_issue(7)["comments"][0]
+        self.w.advance(minutes=5)
+        spec["body"] = spec["body"].replace("```toml\n", "```toml\n# v2: the reference is A4 = 440 Hz\n", 1)
+        spec["updated_at"] = self.w.iso()
+        self.w.advance(minutes=5)
+        self.w.label(7, "agent-ready", MAINTAINER, remove=True)
+        self.w.label(7, "agent-ready", MAINTAINER)
+        self.build()
+        self.assertEqual(n["k"], 2)                                     # the new spec built, unanswered
+        self.assertTrue(self.w.head(F, "agent/tiny"))
+        self.assertNotIn("build-7", factory.read_status().get("awaiting") or {})
+        self.assertNotIn("awaiting-input", self.w.dock_issue(7)["labels"])
+
     def test_an_answer_that_changes_the_spec_waits_for_approval(self):
         n = {"k": 0}
 
