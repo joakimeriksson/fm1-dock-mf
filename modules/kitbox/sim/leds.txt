@@ -1,0 +1,19 @@
+0 phase lead
+500 kd 1
+520 ku 1
+500 phase kick
+1500 kd 10
+1520 ku 10
+1500 phase open
+1700 kd 8
+1720 ku 8
+1700 phase choke
+2500 kd 13
+2520 ku 13
+2500 phase unbuilt
+3000 cc 16 3
+3000 phase cc16
+3500 kd 3
+3520 ku 3
+3500 phase snare
+4500 end
