@@ -11,8 +11,8 @@ and playing it on an FM-1, before the merge.
 | --- | --- | --- | --- |
 | [triage](triage.md) | an operator labelled an issue here `module-request`, and it has no spec; or, for the next round, labelled it `next-round` | the issue, and comments up to the label (later ones: operators' only); for a round, the last spec, the comments since and the module as it stands | questions (at most three a run, until answered) or a draft spec; the dispatcher posts them |
 | [planner](planner.md) | as the builder, just before it: once per approved spec | the approved spec; reads the rules, the contract and the base module | a plan, which the dispatcher commits as `modules/<dir>/PLAN.md` and posts on the request |
-| [builder](builder.md) | an operator added `agent-ready` after the operator's spec comment was last edited | the approved spec, the plan, and a failed earlier attempt's notes | files in `modules/<dir>/`, and the PR's account |
-| [fixer](fixer.md) | the check is red on a factory job's PR, at a commit the factory pushed (twice per PR at most); or its review has must-fix or should-fix findings or questions (the review round: once per PR) | the failing lines, or the review's findings and the answers; the spec, operators' comments | files in `modules/<dir>/`, and a comment |
+| [builder](builder.md) | an operator added `agent-ready` after the operator's spec comment was last edited | the approved spec, the plan, a failed earlier attempt's notes, and for a next milestone the findings the last one's review left open | files in `modules/<dir>/`, and the PR's account |
+| [fixer](fixer.md) | the check is red on a factory job's PR, at a commit the factory pushed (twice per PR at most); or its review has must-fix or should-fix findings or questions (the review round; a second only while a must fix is open) | the failing lines, or the review's findings and the answers; the spec, operators' comments | files in `modules/<dir>/`, and a comment |
 | [reviewer](reviewer.md) | the check is green on a factory job's PR at the factory's commit, or an operator authorized that exact commit | that commit's tree, diff and spec; it may run the factory's own check and harness on that tree | its findings as JSON; the dispatcher writes and posts the review |
 
 ## Authorization: deny by default
@@ -232,20 +232,22 @@ the approval is bound to its SHA-256, like any spec's, and an edit lapses it for
    round is under way, and the review has no must-fix open. The spec's budget must still hold a planner and a
    builder run at their caps (set `planner_run` and `builder_run` in `[budget]` to reach further). The planner and the
    builder get the list (built, this one, later) and build this milestone only; everything due before must still pass.
+   The builder also gets the must-fix and should-fix findings the last milestone's review left open (between
+   `<left open>` tags), to fix with this milestone or say why not.
 3. **It stops and says why** on the request, once, after a milestone marked `listen`, before a milestone whose
    criterion redefines one of an earlier milestone's (the same `what`, other values), and while a must-fix is open
-   after the review round. **An operator's `next-milestone`**, added after that comment, lets it go on (the
+   after the review rounds. **An operator's `next-milestone`**, added after that comment, lets it go on (the
    dispatcher takes the label off); a label from before, or anyone else's, does not. `needs-human` or a red check
    holds it as any build. A spent budget is a stop no label lifts: comment and add `next-round` for a new spec.
-4. Each milestone gets its own fixer tries and its own review round (`fix-N` and `review-fix` are cleared when it
-   is built). Commits carry `Factory-Milestone: m of N`; its job is `build-<n>-m<m>` (`build-<n>-r<k>-m<m>` in a later
-   round). If the maintainer merged the pull request at a stop, the next milestone gets a branch `agent/<dir>-m<m>`
-   and a new draft PR, with a raised `version`, as a round does.
+4. Each milestone gets its own fixer tries and its own review rounds (`fix-N`, `review-fix` and `review-fix-2` are
+   cleared when it is built). Commits carry `Factory-Milestone: m of N`; its job is `build-<n>-m<m>`
+   (`build-<n>-r<k>-m<m>` in a later round). If the maintainer merged the pull request at a stop, the next
+   milestone gets a branch `agent/<dir>-m<m>` and a new draft PR, with a raised `version`, as a round does.
 
 A round that only fixes findings needs no approval: the review round (below) and CI's fixer run under the approval
 of the work they fix, each milestone's included.
 
-## The review round: findings become one fixer run
+## The review round: findings become a fixer run
 
 The reviewer measures before it judges: it may run the factory's own `check_module.py` and `hbsim.py` (this
 checkout's copies, by their full paths) on the pull request's tree, and the PR's own `sim/` scripts with them. It
@@ -257,7 +259,10 @@ decision). A review in plain Markdown is posted as it is and starts nothing; JSO
 
 On a factory job's own pull request, a review with a must fix, a should fix or a question starts **the review
 round**, once per pull request and round or milestone (the label `review-fix`, added before anything is asked or
-run, cleared when the next round or milestone is built onto the PR):
+run, cleared when the next round or milestone is built onto the PR). A must fix still open in the review of its
+fixer's commit starts **one more** (`review-fix-2`; `REVIEW_ROUNDS` in all): it asks no questions (they are the
+maintainer's then) and its fixer gets that review's must-fix and should-fix findings and the operators' comments,
+the answers among them. A should fix or a question alone starts no later round.
 
 1. The review's questions (the first three) are asked on the pull request, as clarification questions: answers from
    operators and named answerers only, `defaults` takes the recommended ones, `awaiting-input` on the request. No
@@ -265,7 +270,8 @@ run, cleared when the next round or milestone is built onto the PR):
 2. Then one fixer run gets the must-fix and should-fix findings and the answers (between `<review>` and `<answers>`
    tags), under the round's approval and budget like any fixer run: the review starts it, it never authorizes it.
 3. Its change is committed, checked again here and pushed as the CI fixer's is. CI runs, and the reviewer reviews
-   the new commit; that review is posted, and starts nothing more: "the review round is used".
+   the new commit; that review is posted, and starts the next round if a must fix is still open and a round is
+   left, else nothing more: "the review rounds are used", or "no must fix is left".
 
 A fixer that changes nothing (the findings are wrong, or the answers asked for nothing) says why, without
 `needs-human`. If the pull request moves while the questions wait, the round ends; if no fixer ran in it, the
@@ -293,7 +299,8 @@ A fixer that changes nothing (the findings are wrong, or the answers asked for n
 - **Bound to commits.** The fixer, the reviewer and `accept` act on a pull request's exact head, and only after the
   check ran on that commit; a review names its commit, and a new commit is reviewed again.
 - **Attempts are counted before a run:** the builder's in its job file (at most 2 for a spec), the fixer's by adding
-  `fix-1` / `fix-2` before the agent starts, the review round's by `review-fix`. A crash still counts.
+  `fix-1` / `fix-2` before the agent starts, the review rounds' by `review-fix` and `review-fix-2`. A crash still
+  counts.
 
 ## Running it
 
