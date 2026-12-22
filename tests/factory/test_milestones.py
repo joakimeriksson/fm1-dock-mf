@@ -215,14 +215,41 @@ class Review(Base):
                                                               "GPL-3.0-only */\nint tiny(void) { return 442; }\n"}))
         factory.do_fixer(self.n, args())
         self.green_and_reviewed(finding("f3", "must_fix", "Still a division by zero."))
-        self.assertEqual(self.due(), [7])
+        self.assertEqual(self.due(), [])                        # the second round first, nothing said
+        factory.do_builder(7, args())
+        self.assertEqual(self.issue_comments("The factory stopped"), [])
+        self.w.agents["fixer"] = builder_writes(dict(GOOD, **{"modules/tiny/tiny.c": "/* SPDX-License-Identifier: "
+                                                              "GPL-3.0-only */\nint tiny(void) { return 443; }\n"}))
+        factory.do_fixer(self.n, args())
+        self.assertIn("review-fix-2", self.w.factory_prs()[self.n]["labels"])
+        self.green_and_reviewed(finding("f4", "must_fix", "Still a division by zero, elsewhere."),
+                                finding("f5", "should_fix", "The card says 440 Hz."))
+        self.assertEqual(self.roles().count("fixer"), 2)
+        self.assertEqual(self.due(), [7])                       # both rounds used: the stop
         factory.do_builder(7, args())
         (hold,) = self.issue_comments("The factory stopped")
-        self.assertIn("must-fix findings open: `f3`", hold)
+        self.assertIn("must-fix findings open: `f4`", hold)
         self.assertEqual(self.roles().count("builder"), 1)
         self.w.label(7, "next-milestone", MAINTAINER)           # the maintainer's call: go on anyway
         self.next(2)
         self.assertEqual(self.roles().count("builder"), 2)
+        self.assertIn("<left open>", self.prompts["builder"])  # the next milestone's builder gets what is open
+        self.assertIn("[f4] modules/tiny/tiny.c:2 (must fix): Still a division by zero, elsewhere.",
+                      self.prompts["builder"])
+        self.assertIn("[f5]", self.prompts["builder"])
+        self.assertNotIn("left open", self.prompts["planner"])
+
+    def test_should_fix_left_after_a_clean_round_goes_to_the_next_builder(self):
+        self.start()
+        self.green_and_reviewed(finding("f1", "should_fix", "The level is a little low."))
+        self.w.agents["fixer"] = builder_writes(dict(GOOD, **{"modules/tiny/tiny.c": "/* SPDX-License-Identifier: "
+                                                              "GPL-3.0-only */\nint tiny(void) { return 441; }\n"}))
+        factory.do_fixer(self.n, args())
+        self.green_and_reviewed(finding("f2", "should_fix", "The card is a little long."))
+        self.assertEqual(factory.find_fixer({"agent_prs": factory.agent_prs()}), [])   # no must fix: no 2nd round
+        self.next(2)                                            # no stop either: a should fix holds nothing
+        self.assertIn("[f2] modules/tiny/tiny.c:2 (should fix): The card is a little long.", self.prompts["builder"])
+        self.assertEqual(self.roles().count("fixer"), 1)
 
 
 class Budget(Base):
