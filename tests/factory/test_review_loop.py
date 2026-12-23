@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """The review round: the reviewer may run the factory's own check and harness; its must-fix and should-fix findings
-start one fixer round on the factory's own pull request, and its questions go first to the answerers as
-clarification questions. Once per pull request; the operator's approval of the round is what pays for it, never the
-review itself. Deterministic: the fakes of fakes.py, no agent, no money.
+start a fixer round on the factory's own pull request, and its questions go first to the answerers as
+clarification questions. A must fix still open after it starts one more (REVIEW_ROUNDS in all), and no more; the
+operator's approval of the round is what pays for it, never the review itself. Deterministic: the fakes of
+fakes.py, no agent, no money.
 
   python3 -m unittest discover -s tests/factory -v"""
 import json
@@ -88,7 +89,7 @@ class Measures(Base):
 
 
 class Round(Base):
-    def test_findings_start_one_fixer_round_and_only_one(self):
+    def test_findings_start_a_fixer_round_and_a_must_fix_left_one_more(self):
         self.review(reviews(finding("f1", "must_fix", "A division by zero at velocity 0."),
                             finding("f2", "should_fix", "The LED stays dark on the play page.")))
         self.assertEqual(self.fixer_due(), [self.n])
@@ -105,14 +106,46 @@ class Round(Base):
         self.assertNotEqual(after, before)
         self.assertIn("review-fix", self.pr_labels())
         self.assertFalse(self.pr_labels() & {"fix-1", "fix-2", "needs-human"})    # CI's tries are untouched
-        self.assertTrue(any("The review round's fixer run" in t for t in self.comments(factory.FIX_MARK.format(after))))
+        self.assertTrue(any("Review round 1 of 2: its fixer run" in t
+                            for t in self.comments(factory.FIX_MARK.format(after))))
         self.assertEqual(self.fixer_due(), [])                  # CI has not run on the new commit
         self.assertEqual(self.w.ci(F, "agent/tiny"), "success")
-        self.review(reviews(finding("f3", "must_fix", "Still a division by zero.")))    # the new commit's review
+        self.review(reviews(finding("f3", "must_fix", "Still a division by zero."), QUESTION))   # the new commit's
         (second,) = self.comments(factory.REVIEW_MARK.format(after))
-        self.assertIn("review round is used", second)
-        self.assertEqual(self.fixer_due(), [])                  # never a second round
+        self.assertIn("Review round 2 of 2 starts", second)
+        self.assertEqual(self.fixer_due(), [self.n])            # a must fix is still open: one more round
+
+        def fixer2(box, prompt):
+            self.assertIn("review round 2 of 2", prompt)
+            self.assertIn("[f3]", prompt)
+            again = dict(FIXED, **{"modules/tiny/tiny.c": "/* SPDX-License-Identifier: GPL-3.0-only */\n"
+                                                           "int tiny(void) { return 441; }\n"})
+            return builder_writes(again, result="Fixed f3.")(box, prompt)
+        self.w.agents["fixer"] = fixer2
+        factory.do_fixer(self.n, args())                        # asks nothing: the question is the maintainer's
+        self.assertEqual(self.comments("factory:questions rfix-"), [])
+        self.assertEqual(self.roles().count("fixer"), 2)
+        self.assertIn("review-fix-2", self.pr_labels())
+        third = self.w.head(F, "agent/tiny")
+        self.assertEqual(self.w.ci(F, "agent/tiny"), "success")
+        self.assertTrue(any("Review round 2 of 2" in t for t in self.comments(factory.FIX_MARK.format(third))))
+        self.review(reviews(finding("f4", "must_fix", "Still, again.")))
+        (last,) = self.comments(factory.REVIEW_MARK.format(third))
+        self.assertIn("2 review rounds are used", last)
+        self.assertEqual(self.fixer_due(), [])                  # never a third
         factory.do_fixer(self.n, args())
+        self.assertEqual(self.roles().count("fixer"), 2)
+
+    def test_a_second_round_is_only_for_a_must_fix(self):
+        self.review(reviews(finding("f1", "must_fix", "A division by zero at velocity 0.")))
+        self.w.agents["fixer"] = builder_writes(FIXED, result="Fixed f1.")
+        factory.do_fixer(self.n, args())
+        after = self.w.head(F, "agent/tiny")
+        self.assertEqual(self.w.ci(F, "agent/tiny"), "success")
+        self.review(reviews(finding("f2", "should_fix", "The LED stays dark."), QUESTION))
+        (text,) = self.comments(factory.REVIEW_MARK.format(after))
+        self.assertIn("No must fix is left", text)
+        self.assertEqual(self.fixer_due(), [])
         self.assertEqual(self.roles().count("fixer"), 1)
 
     def test_questions_wait_for_an_answerer_then_the_fixer_takes_the_answers(self):

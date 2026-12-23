@@ -55,8 +55,10 @@ Milestones: an approved spec may list its rounds in order ([[milestones]], tools
 approval and one budget. Each after the first is built onto the same pull request without a new approval while the
 check is green on its head, the review there has no must-fix open, no review round is under way, and the budget holds
 a plan and a build; it stops and says why after a listen milestone, before one that redefines an earlier target, and
-while a must-fix is open, until an operator's next-milestone (added after that comment). spec.toml's header names the
-milestone built, and the check holds the module to the criteria due by it. agents/README.md, Milestones.
+while a must-fix is open after the review rounds (REVIEW_ROUNDS: a later one only for a must fix still open), until an
+operator's next-milestone (added after that comment). The next milestone's builder gets what the last review left
+open. spec.toml's header names the milestone built, and the check holds the module to the criteria due by it.
+agents/README.md, Milestones.
 
 Scheduling: one lock for ticks and runs. close stops new work at once; a run under way finishes and the job is then
 unloaded (close --now unloads at once, which kills the run: launchd stops the whole process group). Each agent run
@@ -92,6 +94,8 @@ DOCK_REPO = os.environ.get("FACTORY_DOCK_REPO", "joakimeriksson/fm1-dock")
 CHECK_WORKFLOW = {FACTORY_REPO: "check.yml"}
 MAX_OPEN = 2                                            # agent pull requests open at once
 FIX_TRIES = 2                                           # fixer runs per pull request
+REVIEW_ROUNDS = 2                                       # review rounds per pull request and round or milestone: a
+#                                                         later one only while a must fix is still open
 BUILD_TRIES = 2                                         # builder runs per request (a spec)
 PLAN_TRIES = 2                                          # planner runs per spec
 MAX_PLAN = 40_000                                       # characters of a plan kept (PLAN.md)
@@ -142,7 +146,8 @@ LABELS = {                                              # all in the factory: re
     "agent-building": ("fbca04", "the builder agent has a pull request open for it"),
     "fix-1": ("f9d0c4", "the fixer agent ran once"),
     "fix-2": ("f9d0c4", "the fixer agent ran twice"),
-    "review-fix": ("f9d0c4", "the review round: the fixer agent took the review's findings (once per pull request)"),
+    "review-fix": ("f9d0c4", "the review round: the fixer agent took the review's findings"),
+    "review-fix-2": ("f9d0c4", "the second review round: the fixer agent took a must fix still open"),
     "awaiting-input": ("fbca04", "the factory asked questions here and waits for an answer"),
     "next-round": ("d4c5f9", "an operator asks for another round: triage drafts the next spec from the comments"),
     "next-milestone": ("d4c5f9", "an operator lets the factory go on past a milestone's stop"),
@@ -1228,7 +1233,7 @@ def milestone_step(n, ap, g):
         return {"state": "build", "m": m}
     if m >= max(1, len(ms)):
         return {"state": "done", "m": m}
-    nxt, reasons = m + 1, []
+    nxt, reasons, left = m + 1, [], []
     p = pr(FACTORY_REPO, j.get("pr")) if j.get("pr") else None
     if (p or {}).get("state") == "OPEN":             # (merged: the maintainer took it; closed: round_base stops)
         head = p["headRefOid"]
@@ -1242,7 +1247,8 @@ def milestone_step(n, ap, g):
             return {"state": "wait", "m": nxt, "why": f"{head[:7]} has no review yet"}
         if review_fix_due(p):
             return {"state": "wait", "m": nxt, "why": "the review's round is under way"}
-        must = [f for f in rj.get("findings") or [] if f.get("severity") == "must_fix"]
+        left = [f for f in rj.get("findings") or [] if f.get("severity") in ("must_fix", "should_fix")]
+        must = must_fix(rj)
         if must:
             reasons.append(f"the review of {head[:7]} has must-fix findings open: " +
                            ", ".join(f"`{f['id']}`" for f in must[:8]))
@@ -1258,10 +1264,10 @@ def milestone_step(n, ap, g):
     reasons += [f"milestone {nxt} ({ms[nxt - 1]['name']}) changes `{what}`, a target of milestone {early}"
                 for what, early in milestones.changes(ap["data"], nxt)]
     if not reasons:
-        return {"state": "build", "m": nxt}
+        return {"state": "build", "m": nxt, "left": left, "at": head if left else None}
     c = hold_comment(n, j.id)
     if c and lifted(n, c):
-        return {"state": "build", "m": nxt, "lifted": True}
+        return {"state": "build", "m": nxt, "lifted": True, "left": left, "at": head if left else None}
     return {"state": "hold", "m": nxt, "job": j, "why": reasons, "posted": bool(c)}
 
 
@@ -1930,8 +1936,8 @@ def publish_round(n, ap, a, job):
         open_pr(n, ap, br, job.get("body"), job.get("verdict"), a, job=job)
         return
     num, step, prev = job.get("pr"), step_name(ap), before_this(ap)
-    used = labels_of(pr(FACTORY_REPO, num) or {}) & ({f"fix-{i}" for i in range(1, FIX_TRIES + 1)} | {"review-fix"})
-    if used:                                            # new approved work: the fixer's tries and the review round
+    used = labels_of(pr(FACTORY_REPO, num) or {}) & ({f"fix-{i}" for i in range(1, FIX_TRIES + 1)} | REVIEW_LABELS)
+    if used:                                            # new approved work: the fixer's tries and the review rounds
         label(FACTORY_REPO, "pr", num, a, remove=sorted(used))      # start again
     body = pr_body(job.get("body"), n, ap, job.get("verdict"))
     say(FACTORY_REPO, "pr", num, f"## {step[0].upper()}{step[1:]}\n\n" + body, a, mark=built_mark(num, k, m))
@@ -1993,6 +1999,16 @@ def before_this(ap):
     if m > 1:
         return f"milestone {m - 1} ({ms[m - 2]['name']})"
     return f"round {k - 1}" if k > 1 else None
+
+
+def left_brief(job):
+    """the findings the last milestone's review left open (its rounds used, or lifted past by an operator): the next
+    milestone's builder fixes them too, or says why not"""
+    left = job.get("left") or []
+    return fence("left open", f"The review of {job.get('left_at')[:7]}, the last milestone's head, left these "
+                 "open. Fix each as part of this milestone, or say in your summary why not:\n\n" +
+                 "\n".join(f"[{f['id']}] {f['where']} ({f['severity'].replace('_', ' ')}): {f['text']}"
+                            for f in left)) if left else ""
 
 
 def milestone_brief(ap):
@@ -2110,6 +2126,8 @@ def do_builder(n, a):
             post_hold(n, ap, st, a)
             return
         m = st["m"]
+        if st.get("left") and not round_job(n, k, m).get("left_at"):    # kept: later ticks no longer see them
+            round_job(n, k, m).set(left=st["left"], left_at=st["at"])
         if st.get("lifted"):
             label(FACTORY_REPO, "issue", n, a, remove=["next-milestone"])
     ap = dict(ap, milestone=m)
@@ -2120,7 +2138,7 @@ def do_builder(n, a):
         if not a.spec and (reconcile_build(n, ap, a) if first else reconcile_round(n, ap, a, job)):
             return
         if job.get("spec") and job.get("spec") != ap["sha"]:  # a new spec (approved again): its own attempts;
-            job.d = {k: job.d[k] for k in ("wip", "answers_given", "pauses") if k in job.d}  # its answers, its work
+            job.d = {k: job.d[k] for k in ("wip", "answers_given", "pauses", "left", "left_at") if k in job.d}
         if job.get("phase") == "awaiting-input" and not a.spec:
             if resume(job, answerers(policy(), comments_api(n)), (g or {}).get("at"), a) is None:
                 return                                  # still waiting: nothing runs, nothing is spent
@@ -2180,7 +2198,7 @@ def do_builder(n, a):
                                  "wrote them: do not change either). Change the module to meet this spec, which is "
                                  "the whole module after this round" +
                                  (f"; {prev} is merged, so raise `version` in module.cfg"
-                                  if mode == "new" else "") + "\n") + milestone_brief(ap), box,
+                                  if mode == "new" else "") + "\n") + milestone_brief(ap) + left_brief(job), box,
                                 f"issue-{n}", dock, recheck, module=d)
             job.set(notes=attempt_notes(box, job.get("attempts"), entry))
             if entry["outcome"] == "held":
@@ -2251,6 +2269,23 @@ def own_job(p):
     return job if job and p.get("headRefName") == job.get("branch") else None
 
 
+def round_label(r):
+    """review round r's label: review-fix, review-fix-2, ..."""
+    return "review-fix" if r == 1 else f"review-fix-{r}"
+
+
+REVIEW_LABELS = {round_label(r) for r in range(1, REVIEW_ROUNDS + 1)}
+
+
+def rounds_used(p):
+    """how many of pull request p's review rounds (this round or milestone) are used: their labels"""
+    return len(labels_of(p) & REVIEW_LABELS)
+
+
+def must_fix(rj):
+    return [f for f in rj.get("findings") or [] if f.get("severity") == "must_fix"]
+
+
 def actionable(rj):
     """a posted review that starts the review round: a must fix, a should fix, or a question to ask"""
     return bool(rj.get("posted") and (rj.get("questions") or
@@ -2258,8 +2293,9 @@ def actionable(rj):
 
 
 def review_fix_due(p):
-    """pull request p's review at its head starts (or goes on with) its one review round: (review job, round job),
-    else None. The round is once per pull request: the review-fix label, added before anything is asked or run"""
+    """pull request p's review at its head starts (or goes on with) a review round: (review job, round job), else
+    None. The first takes any finding to fix or question; a later one (up to REVIEW_ROUNDS) only a must fix still
+    open after the last. Each is counted by its label, added before anything is asked or run"""
     sha0 = p["headRefOid"]
     rj = Job(f"review-{p['number']}-{sha0[:12]}")
     if not actionable(rj):
@@ -2267,8 +2303,11 @@ def review_fix_due(p):
     fj = Job(f"rfix-{p['number']}-{sha0[:12]}")
     if fj.get("phase") in RFIX_DONE:
         return None
-    if "review-fix" in labels_of(p) and not fj.get("claimed"):
-        return None                                     # used by an earlier review of this pull request
+    if fj.get("claimed"):
+        return rj, fj
+    used = rounds_used(p)
+    if used >= REVIEW_ROUNDS or (used and not must_fix(rj)):
+        return None                                     # the rounds are used, or what is left is no must fix
     return rj, fj
 
 
@@ -2351,9 +2390,11 @@ def do_review_fix(n, a, p, g0, recheck, d, req, who, rj, job):
                 update_status(problem=why)
                 print(f"  fixer #{n}: {why}")
                 return
-            label(FACTORY_REPO, "pr", n, a, add=["review-fix"])          # counted before anything: once per PR
-            job.set(claimed=True, phase="claimed", request=req, pr=n, sha=sha0, review=rj.id)
-        if job.get("phase") == "claimed" and rj.get("questions"):
+            r = rounds_used(p) + 1
+            label(FACTORY_REPO, "pr", n, a, add=[round_label(r)])        # counted before anything is asked or run
+            job.set(claimed=True, phase="claimed", request=req, pr=n, sha=sha0, review=rj.id, round=r)
+        r = job.get("round", 1)
+        if job.get("phase") == "claimed" and rj.get("questions") and r == 1:     # a later round asks nothing
             job.set(questions=rj.get("questions"), pauses=1, asked_role="reviewer")
             ask(job, "pr", n, rj.get("questions"), 1, who, "**The reviewer asks** (from its review above). The "
                 "fixer agent takes the review's findings once these are answered; nothing runs until then.", a)
@@ -2364,14 +2405,19 @@ def do_review_fix(n, a, p, g0, recheck, d, req, who, rj, job):
         if fetch_pr(FACTORY_REPO, n) != sha0:
             return
         fixes = [f for f in rj.get("findings") or [] if f["severity"] in ("must_fix", "should_fix")]
+        again = (f" This is review round {r} of {REVIEW_ROUNDS}: the must fix below was still open after the last "
+                 "round's fixer run. The answers given in the last round are in the operators' comments."
+                 if r > 1 else "")
         brief = fence("review", f"The reviewer's findings on {sha0[:7]} (CI green there). Fix each must fix and "
-                      "should fix, or say why not; the questions' answers, if any, are between <answers> tags.\n\n" +
+                      "should fix, or say why not; the questions' answers, if any, are between <answers> tags." +
+                      again + "\n\n" +
                       ("\n".join(f"[{f['id']}] {f['where']} ({f['severity'].replace('_', ' ')}): {f['text']}"
                                  for f in fixes) or "(none to fix: only the answers)"))
         job.set(ran=True)
         fix_attempt(n, a, job, p, d, req, who, recheck, brief=brief,
                     subject=f"{d}: the fixer's change for the review of {sha0[:7]}", attempt="review",
-                    footer=f"The review round's fixer run, on {sha0[:7]} (the commit reviewed)", stuck_human=False)
+                    footer=f"Review round {r} of {REVIEW_ROUNDS}: its fixer run, on {sha0[:7]} (the commit reviewed)",
+                    stuck_human=False)
     except Stop as e:
         stop(FACTORY_REPO, "pr", n, a, str(e), f"rfix-{n}-{sha0[:12]}")
 
@@ -2520,15 +2566,16 @@ def review_text(r, after):
 
 def drop_stale_rounds(n, sha0, a):
     """a review round of pull request n still waiting on an older commit: it ends (stale), and if no fixer ran in
-    it, the round is given back (the review-fix label goes) for the review of the new head"""
+    it, the round is given back (its label goes) for the review of the new head"""
     for f in sorted((HOME / "jobs").glob(f"rfix-{n}-*.json")):
         j = Job(f.stem)
         if f.stem == f"rfix-{n}-{sha0[:12]}" or j.get("phase") in RFIX_DONE:
             continue
         j.set(phase="stale")
         waiting(j.id)
-        if not j.get("ran") and "review-fix" in labels_of(pr(FACTORY_REPO, n) or {}):
-            label(FACTORY_REPO, "pr", n, a, remove=["review-fix"])
+        mine = round_label(j.get("round", 1))
+        if not j.get("ran") and mine in labels_of(pr(FACTORY_REPO, n) or {}):
+            label(FACTORY_REPO, "pr", n, a, remove=[mine])
         req = j.get("request")
         if req and "awaiting-input" in labels_of(issue(req) or {}) and not any(
                 Job(x.stem).get("phase") == "awaiting-input" and Job(x.stem).get("request") == req
@@ -2607,12 +2654,20 @@ def do_reviewer(item, a):
     if own_job(p):
         drop_stale_rounds(n, sha0, a)
     if own_job(p) and actionable(dict(rj.d, posted=True)):
-        if "review-fix" in labels_of(pr(repo, n)) and not Job(f"rfix-{n}-{sha0[:12]}").get("claimed"):
-            after = "**This pull request's review round is used:** what is left here is the maintainer's."
+        used, claimed = rounds_used(pr(repo, n)), Job(f"rfix-{n}-{sha0[:12]}").get("claimed")
+        if used >= REVIEW_ROUNDS and not claimed:
+            after = f"**This pull request's {REVIEW_ROUNDS} review rounds are used:** what is left here is the " \
+                    "maintainer's."
+        elif used and not claimed and not must_fix(r):
+            after = "**No must fix is left:** a later review round is only for one, so what is left here is the " \
+                    "maintainer's."
+        elif used and not claimed:
+            after = (f"**Review round {used + 1} of {REVIEW_ROUNDS} starts:** a must fix is still open, so the fixer "
+                     "agent takes the must-fix and should-fix findings again (questions are the maintainer's now).")
         else:
             first = "the questions are asked below first, then " if r["questions"] else ""
             after = (f"**The review round starts:** {first}the fixer agent takes the must-fix and should-fix findings "
-                     "(once on this pull request).")
+                     f"(and again, up to {REVIEW_ROUNDS} rounds, while a must fix is still open after one).")
             if len([f for f in r["findings"] if f["severity"] == "question"]) > len(r["questions"]):
                 after += f" Questions after the first {MAX_QUESTIONS} are for the maintainer."
     say(repo, "pr", n, review_text(r, after) + foot, a, mark=REVIEW_MARK.format(sha0))
