@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# KITBOX's accent: the snare, the kick and the closed hat each at velocity 99 (no accent), 100 and 127 (accents),
+# 1 s apart, in the 808 kit and then the 909 kit (sim/measure.py reads the phases)
+0 phase lead
+100 pc 0
+500 phase s99
+500 on 38 99
+1500 phase s100
+1500 on 38 100
+2500 phase s127
+2500 on 38 127
+3500 phase k99
+3500 on 36 99
+4500 phase k100
+4500 on 36 100
+5500 phase k127
+5500 on 36 127
+6500 phase h99
+6500 on 42 99
+7500 phase h100
+7500 on 42 100
+8500 phase h127
+8500 on 42 127
+9400 pc 1
+9500 phase S99
+9500 on 38 99
+10500 phase S100
+10500 on 38 100
+11500 phase S127
+11500 on 38 127
+12500 phase K99
+12500 on 36 99
+13500 phase K100
+13500 on 36 100
+14500 phase K127
+14500 on 36 127
+15500 phase H99
+15500 on 42 99
+16500 phase H100
+16500 on 42 100
+17500 phase H127
+17500 on 42 127
+18500 end

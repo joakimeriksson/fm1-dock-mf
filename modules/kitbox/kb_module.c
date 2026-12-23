@@ -1,23 +1,26 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* KITBOX: an 808 / 909-style drum machine, every voice synthesized (kb_engine.c), as a fm1-dock module.
- * The wrapper's pattern (strikes passed to the engine, the screen by kk_ui.h) is fm1-dock's modules/robodrums
- * rd_module.c (GPL-3.0-only, fm1-dock).
+ * The wrapper's pattern (strikes passed to the engine, the screen by kk_ui.h, the kit on the PRESETS encoder) is
+ * fm1-dock's modules/robodrums rd_module.c (GPL-3.0-only, fm1-dock).
  *
- * This version (milestone 1 of 5, "voices"): kick (808 and 909), snare, clap, closed and open hat with the choke.
- *   Black keys     1 kick, 3 snare, 5 clap, 8 closed hat, 10 open hat: each strikes and selects its voice (the
- *                  screen and CC 20-24 edit it); they glow, the selected one is lit; 13 15 17 20 22 25 (cymbal,
- *                  toms, rim, cowbell) stay dark until milestone 2
- * MIDI, any channel: GM drums 35/36 kick, 38/40 snare, 39 clap, 42/44 closed hat, 46 open hat (42 chokes 46);
- * note off ignored; velocity sets the level linearly. CC 7 volume, CC 16 selects a voice (0-10: kick, rim, snare,
- * clap, LT, MT, HT, CH, OH, cym, cow), CC 20-23 its tune, decay, tone, level, CC 24 its 808 (<64) / 909 switch,
- * CC 123 stops every voice. CC 64 is ignored (drums). */
+ * This version (milestone 2 of 5, "kit"): all eleven voices, accent, the four kits.
+ *   Black keys     1 kick, 3 snare, 5 clap, 8 closed hat, 10 open hat, 13 cymbal, 15 low tom, 17 mid tom,
+ *                  20 high tom, 22 rim, 25 cowbell: each strikes (velocity 99, never an accent) and selects its
+ *                  voice (the screen and CC 20-24 edit it); all glow, the selected one is lit
+ *   PRESETS        the kit: 808, 909, HYBRID, TIGHT
+ * MIDI, any channel: GM drums 35/36 kick, 37 rim, 38/40 snare, 39 clap, 41/43 low tom, 45/47 mid tom, 48/50 high
+ * tom, 42/44 closed hat, 46 open hat (42 chokes 46), 49/51/57 cymbal, 56 cowbell; note off ignored; velocity sets
+ * the level linearly, 100 or more plays an accent. Program change 0-3 the kit. CC 7 volume, CC 16 selects a voice
+ * (0-10: kick, rim, snare, clap, LT, MT, HT, CH, OH, cym, cow), CC 20-23 its tune, decay, tone, level, CC 24 its
+ * 808 (<64) / 909 switch (editing a voice edits the playing kit), CC 123 stops every voice. CC 64 is ignored
+ * (drums). */
 #include "hb_module.h"
 #include "kk_ui.h"
 #include "kb_engine.h"
 
 static const hb_host_t *H;
 static kb_t kb;
-static uint32_t sel, drawn_sel = ~0u, drawn_mode = ~0u, screen_dirty = 1;
+static uint32_t sel, drawn_sel = ~0u, drawn_mode = ~0u, drawn_kit = ~0u, screen_dirty = 1;
 static uint32_t drawn_vals[4] = {~0u, ~0u, ~0u, ~0u};
 static uint8_t shown[41];                       /* what each LED shows (0 off, 1 lit, 2 glow) */
 
@@ -43,6 +46,12 @@ static void note_on(uint32_t key, uint32_t vel)
     if (!vel || key < 35u || key > 57u) return;   /* note off (velocity 0) is ignored */
     if (GM[key - 35u] != 0xFFu) kb_hit(&kb, GM[key - 35u], vel);
 }
+static void load_kit(uint32_t n)
+{
+    if (n >= KB_N_KITS) return;
+    kb_load_kit(&kb, n);
+    screen_dirty = 1;
+}
 static void control(uint32_t num, uint32_t val)
 {
     kb_vpar_t *p = &kb.kit.v[sel];
@@ -65,6 +74,7 @@ static void midi(uint32_t st, uint32_t d1, uint32_t d2)
     switch (st & 0xF0u) {
     case 0x90: note_on(d1, d2); break;
     case 0xB0: control(d1, d2); break;
+    case 0xC0: load_kit(d1); break;
     default: break;
     }
 }
@@ -75,11 +85,16 @@ static void render(int32_t *out, uint32_t n) { kb_render(&kb, out, n); }
 static void ui(uint32_t ev, int32_t arg)
 {
     uint32_t id = HB_EV_ID(ev), i;
+    if (HB_EV_KIND(ev) == HB_EV_ENC) {
+        if (id == HB_ENC_PRESETS) load_kit(kk_clamp((int32_t)kb.kit_no + arg, 0, (int32_t)KB_N_KITS - 1));
+        return;
+    }
     if (HB_EV_KIND(ev) != HB_EV_KEY_DOWN) return;   /* the white keys and the buttons: milestone 3 */
     for (i = 0; i < N_BLACK; i++)
         if (BLACK_KEY[i] == id) {
-            if (KB_BUILT >> BLACK_INS[i] & 1u) { sel = BLACK_INS[i]; screen_dirty = 1; }
-            kb_hit(&kb, BLACK_INS[i], arg > 0 ? (uint32_t)arg : 99u);   /* (99: never an accent) */
+            sel = BLACK_INS[i];
+            screen_dirty = 1;
+            kb_hit(&kb, BLACK_INS[i], arg > 0 && arg < 99 ? (uint32_t)arg : 99u);   /* never an accent */
             return;
         }
 }
@@ -93,31 +108,29 @@ static void set_led(uint32_t id, uint32_t on)
 static void leds(void)
 {
     uint32_t i;
-    /* the spec's panel: every built voice's key glows, the selected one is lit (docs/panel.md) */
-    for (i = 0; i < N_BLACK; i++) {
-        uint32_t ins = BLACK_INS[i];
-        set_led(HB_LED_KEY(BLACK_KEY[i]), !(KB_BUILT >> ins & 1u) ? 0u : ins == sel ? 1u : 2u);
-    }
+    /* the spec's panel: every voice's key glows, the selected one is lit (docs/panel.md) */
+    for (i = 0; i < N_BLACK; i++) set_led(HB_LED_KEY(BLACK_KEY[i]), BLACK_INS[i] == sel ? 1u : 2u);
 }
 static void draw(uint32_t full)
 {
     const kb_vpar_t *p = &kb.kit.v[sel];
     if (full) {
         H->fill(0, 0, 240, 240, KK_BLACK);
-        drawn_sel = drawn_mode = ~0u;
+        drawn_sel = drawn_mode = drawn_kit = ~0u;
         screen_dirty = 1;
     }
     if (screen_dirty) {
         uint32_t k;
-        if (drawn_sel != sel || drawn_mode != p->mode) {
+        if (drawn_sel != sel || drawn_mode != p->mode || drawn_kit != kb.kit_no) {
             char t[24], *q = kk_put_s(t, VNAME[sel]);
-            kk_put_s(q, p->mode ? "  909" : "  808");
+            kk_put_s(q, sel == KB_COW ? "" : p->mode ? "  909" : "  808");
             kk_head(H, "KITBOX", kb.kit.name, "", t);
-            H->text(4, 150, 232, 0, "KICK SNARE CLAP HATS", KK_GREY, 1);
+            H->text(4, 150, 232, 0, "PRESETS / PROGRAM: KIT", KK_GREY, 1);
             H->text(4, 176, 232, 0, "BLACK KEYS / GM NOTES", KK_DIM, 1);
             for (k = 0; k < 4u; k++) drawn_vals[k] = ~0u;
             drawn_sel = sel;
             drawn_mode = p->mode;
+            drawn_kit = kb.kit_no;
         }
         kk_params(H, VOICE, (const uint8_t *)p, drawn_vals, 64);
         screen_dirty = 0;
@@ -132,7 +145,7 @@ static int init(const hb_host_t *h)
     kb_init(&kb);
     sel = KB_KICK;
     for (i = 0; i < sizeof shown; i++) shown[i] = 0;
-    drawn_sel = drawn_mode = ~0u;
+    drawn_sel = drawn_mode = drawn_kit = ~0u;
     screen_dirty = 1;
     H->log("kitbox: ready");
     return 0;

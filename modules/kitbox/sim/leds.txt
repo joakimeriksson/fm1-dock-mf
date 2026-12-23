@@ -10,10 +10,18 @@
 1700 phase choke
 2500 kd 13
 2520 ku 13
-2500 phase unbuilt
-3000 cc 16 3
-3000 phase cc16
-3500 kd 3
-3520 ku 3
-3500 phase snare
-4500 end
+2500 phase cymbal
+3000 kd 20
+3020 ku 20
+3000 phase hightom
+3500 cc 16 10
+3500 phase cc16
+4000 kd 22
+4020 ku 22
+4000 phase rim
+4500 enc 6 1
+4500 phase presets
+5000 kd 25
+5020 ku 25
+5000 phase cowbell
+6000 end

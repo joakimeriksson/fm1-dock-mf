@@ -17,8 +17,11 @@
 enum { KB_KICK, KB_RIM, KB_SNARE, KB_CLAP, KB_LT, KB_MT, KB_HT, KB_CH, KB_OH, KB_CYM, KB_COW, KB_INSTR };
 /* the voice slots: one an instrument, but the closed and the open hat share one (the choke) */
 enum { KB_S_KICK, KB_S_RIM, KB_S_SNARE, KB_S_CLAP, KB_S_LT, KB_S_MT, KB_S_HT, KB_S_HAT, KB_S_CYM, KB_S_COW, KB_SLOTS };
-/* the instruments built in this version (milestone 1: kick, snare, clap, closed and open hat) */
-#define KB_BUILT ((1u << KB_KICK) | (1u << KB_SNARE) | (1u << KB_CLAP) | (1u << KB_CH) | (1u << KB_OH))
+/* the kits (program change 0-3): 808, 909, HYBRID, TIGHT */
+#define KB_N_KITS 4u
+enum { KB_KIT_808, KB_KIT_909, KB_KIT_HYBRID, KB_KIT_TIGHT };
+/* a strike at this velocity or more is an accent: about +4 dB and a harder, brighter hit */
+#define KB_ACC_VEL 100u
 
 typedef struct { uint8_t tune, decay, tone, level, mode; } kb_vpar_t;   /* 0..100 each; mode 0 = 808, 1 = 909 */
 typedef struct {
@@ -52,13 +55,13 @@ typedef struct {
     uint32_t stop_done;
     uint32_t seed;
     int32_t ch_vol;                             /* MIDI CC 7, Q16: 100 is the kit's own level */
+    uint8_t kit_no;                             /* the kit last loaded (its edits are in kit) */
 } kb_t;
 
 void kb_init(kb_t *d);
-void kb_default_kit(kb_kit_t *k);
+void kb_load_kit(kb_t *d, uint32_t n);          /* main loop: kit n (0-3) becomes the playing kit */
 void kb_hit(kb_t *d, uint32_t instr, uint32_t vel);  /* main loop: a strike, at the next block */
 void kb_stop_all(kb_t *d);
-uint32_t kb_sounding(const kb_t *d);            /* a bit an instrument: sounding now */
 void kb_render(kb_t *d, int32_t *out, uint32_t n);
 
 #endif
