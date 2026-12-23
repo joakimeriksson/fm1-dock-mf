@@ -1,133 +1,213 @@
-# Plan: KITBOX (milestone 1 of 5: voices)
+# Plan: KITBOX
 
 ## Approach
-KITBOX is built the way robodrums is: an integer engine in plain C (`kb_engine.c/.h`, no host calls) and a wrapper (`kb_module.c`: `hb_module_t`, MIDI, the black keys' LEDs, a small screen). This milestone takes robodrums' structures: strike requests passed from the main loop to `render()` through counters, the `expo()` ranges, the noise source, the SVF and the output stage. The voices themselves are written new from the cited papers: kick 808 and 909, snare 808/909, clap 808/909, and one shared hat voice (closed and open, with the choke) fed by the six-square metal bank. The engine's data is laid out now for all 11 instruments in the CC 16 order, so milestones 2-5 only add DSP, kits and the sequencer and never re-shape it. The sequencer, the patterns and the kits are not built in this milestone.
+Milestone 2 builds on what milestone 1 left in `modules/kitbox/`. It keeps the engine/wrapper split (`kb_engine.c` holds plain C with no host calls; `kb_module.c` holds `hb_module_t`, the black keys and the screen) and adds four things:
+- **The last six voices:** low, mid and high tom, rim, cowbell and cymbal. They go into the existing `strike()` and `kb_render()` switch, in the slots that already exist (`KB_S_LT` … `KB_S_COW`).
+- **Accent** on every voice: velocity ≥ 100 adds a fixed gain and a brighter strike.
+- **Four constant kits** (`kb_kit_t`), loaded by program change 0-3 and by the PRESETS encoder.
+- **The metal bank widened:** it now feeds the cymbal and the cowbell as well as the hats.
+
+Nothing is ported this round beyond what milestone 1 already adapted from `$FM1_DOCK/modules/robodrums` (GPL-3.0-only). The new voices are written from the papers the spec names. No new source file is needed.
 
 ## Files
-- `modules/kitbox/module.cfg`: `name = KITBOX`, `version = 1`, `kind = module`, `cflags = -O2 -std=c11` (no float, so no `-mfprev1`). No `includes`: `$FM1_DOCK/tools/hbmod.py` already adds `-Imodules/lib`, which gives `kk_dsp.h` and `kk_ui.h`. The directory's own `*.c` are built without being named.
-- `modules/kitbox/kb_engine.h`: new, `/* SPDX-License-Identifier: GPL-3.0-only */`. Layout adapted from `$FM1_DOCK/modules/robodrums/rd_engine.h` (GPL-3.0-only, fm1-dock; say so in the header).
-  - Instrument order, the CC 16 order, used everywhere: `KB_KICK, KB_RIM, KB_SNARE, KB_CLAP, KB_LT, KB_MT, KB_HT, KB_CH, KB_OH, KB_CYM, KB_COW` (`KB_INSTR 11`).
-  - Voice slots: one per instrument, except CH and OH, which share `KB_SLOT_HAT` (10 slots, 11 instruments: the spec's "open and closed hat share one").
-  - `kb_vpar_t { uint8_t tune, decay, tone, level, mode; }`, with `mode` 0 = 808 and 1 = 909, and `kb_kit_t { kb_vpar_t v[11]; uint8_t volume; char name[12]; }`. Keep both as they are for milestone 2's kits.
-  - `kb_voice_t`: phase/inc/bend for resonator 1 and resonator 2 (the snare's second; later the toms), amp and its decay, noise amp and decay, `kk_svf_t` and its coefficients, a one-pole low-pass state, click, burst counter, `active`.
-  - `kb_t`: the kit, `vo[10]`, the metal bank `uint32_t mph[6], minc[6]`, the volatile `trig_req[11] / trig_vel[11]` and `trig_done`, a volatile `stop_req / stop_done` for CC 123, `seed`, `ch_vol`.
-  - API: `kb_init`, `kb_hit(d, instr, vel)`, `kb_stop_all(d)`, `kb_render(d, out, n)`, `kb_sounding(d)` (a bit per instrument, for the LEDs).
-- `modules/kitbox/kb_engine.c`: new, the same header and attribution. Adapted from `rd_engine.c`: `expo()`, the request handling at the top of `rd_render` (lines 124-125), the `kk_noise` / `kk_svf_run` use and the stereo gain/`kk_out` stage (lines 132-188). New code: a `strike_*()` per voice kind and a per-slot render (below). Cite Werner/Abel/Smith DAFx-14, Werner et al. ICMC 2014 and Reid, Synth Secrets 35-37 and 41-43, in comments beside the constants they give.
-- `modules/kitbox/kb_module.c`: new, the same header; wrapper pattern from `rd_module.c` and `$FM1_DOCK/modules/eminent`. It holds:
-  - `init`, `release`, `note`, `cc`, `midi`, `render`, `ui`, `draw`.
-  - The GM map and the black-key table.
-  - The LEDs and the screen.
-  - Flags `HB_F_SCREEN | HB_F_PANEL`. `HB_F_MIDI_RT` waits for milestone 4.
-  - No `H->save` yet: saving is milestone 5.
-- `modules/kitbox/catalog.json`: the card, by `docs/catalog.md` (below).
-- `modules/kitbox/sim/kit.txt`: the spec's piece, milestone-1 voices only for now. More pieces come with later milestones.
-- `spec.toml` and `PLAN.md`: written by the dispatcher, not by the builder.
+- `modules/kitbox/module.cfg`: unchanged (`-O2 -std=c11`, `kind = module`, no FPU flags). Bump `version = 2`.
+- `modules/kitbox/kb_engine.h` (GPL-3.0-only, header as now). Changes:
+  - drop `KB_BUILT`, or set it to `(1u << KB_INSTR) - 1`;
+  - add `trig_acc` beside `trig_vel`, or pack the accent into bit 7 of `trig_vel`;
+  - add `uint8_t kit_no` to `kb_t`;
+  - declare `void kb_load_kit(kb_t *d, uint32_t n)`, `#define KB_N_KITS 4`, and `extern const char *const KB_KIT_NAME[4]`.
+  - `kb_voice_t` already has every field the new voices need (`ph/inc0/ph2/inc2`, `bend`, `amp/amp2`, `namp`, `f`, `ff/fd`, `lp/k_lp`, `click`). Add nothing unless a voice proves it needs a field.
+- `modules/kitbox/kb_engine.c` (GPL-3.0-only, header as now, with the papers cited beside each new constant). New parts:
+  - `static const kb_kit_t KITS[4]` (808, 909, HYBRID, TIGHT; 4 × 68 B in flash) and `kb_load_kit()`, which copies one into `d->kit`;
+  - `kb_init()` loads HYBRID (see *The spec*, kits);
+  - `strike(d, ins, vel, acc)` gets cases `KB_LT/KB_MT/KB_HT`, `KB_RIM`, `KB_COW` and `KB_CYM`, plus the accent's brightening in every case;
+  - `kb_render()` gets render cases for slots `KB_S_LT`, `KB_S_MT`, `KB_S_HT` (one shared tom body), `KB_S_RIM`, `KB_S_CYM` and `KB_S_COW`, and runs the metal bank while the hat, cymbal or cowbell sounds;
+  - `VG[][]` gets the gains of the new slots, calibrated by measurement.
+- `modules/kitbox/kb_module.c` (GPL-3.0-only, header as now; update the comment block to milestone 2). Changes:
+  - `midi()` gains `case 0xC0:` for d1 < 4 → `kb_load_kit`;
+  - `ui()` gains `HB_EV_ENC` / `HB_ENC_PRESETS` (as `rd_module.c:217`), a delta clamped to 0-3;
+  - every black key strikes and selects its voice, and all 11 glow;
+  - the screen's header names the kit;
+  - `note_on` passes velocity as before; the engine decides the accent.
+- `modules/kitbox/sim/kit.txt`: rewritten as the spec's piece. Every GM note (35-51, 56, 57) once at velocity 127 and once at 60, 600 ms apart, first after `pc 0` (808), then after `pc 1` (909).
+- `modules/kitbox/sim/leds.txt`: extended. After init, all 11 black keys should read 2, with the kick's key 1 at 1. `kd 20` (HT) then makes K20 read 1 and K1 read 2.
+- `modules/kitbox/catalog.json`: updated (see *The card*).
+- `spec.toml`, `PLAN.md`: the dispatcher's; not edited.
 
 ## The spec, point by point
-- **`[budgets]` cpu_worst_pct 25.** Five voices this milestone. Estimated per frame:
-  - kick: sine, bend, amplitude, one-pole low-pass, click; 909 adds `kk_tanh`. About 15-20 multiplies.
-  - snare: 2 sines and an SVF, about 20.
-  - clap: an SVF and the burst counter, about 10.
-  - hat: 6 phase adds, 6 sign bits, an SVF, about 15.
 
-  That is about 70 multiplies a frame with all of them struck. Estimated 8-12 % in fm1-emu (544 ticks a frame at 100 %). Checked by: `report.json` emu worst block, with the chord `36 38 39 42`.
-- **ram_kib 24.** `kb_t` is about 10 × 80 B + 60 B kit + 50 B = about 1 KiB, plus the wrapper's few hundred bytes. Estimated under 2 KiB now; milestone 4's 16 patterns of about 120 B still fit. Checked by: report RAM.
-- **flash_kib 64.** Code only, no tables beyond `kk_dsp`'s. Estimated 10-16 KiB. Checked by: report `.dock` size.
-- **polyphony 11.** One slot per instrument; striking a slot again restarts it. CH and OH share a slot, which is the choke. Checked by: the `steal` phase, all quiet 4 s after.
-- **`[session]` note 36, chord 36 38 39 42, key 1.**
-  - The kick sounds for note 36 at velocity 100.
-  - Black key 1 strikes the kick. The velocity is `arg` when it is above 0, else 99 (not an accent).
-  - The chord's four are all built in this milestone.
-  - Checked by: the harness phases `note`, `chord8` and emu "key / note / chord sound".
-- **Accept "kick level, velocity 127", −12…−3.** Aim for about −8 dBFS (see Risks: accent headroom). Checked by: report accept, `peak_dbfs` phase `hit`.
-- **Accept snare −14…−3.** Aim for about −9.
-- **Accept clap −16…−3.** Aim for about −10.
-- **Accept closed hat −20…−6.** Aim for about −13.
-- **Accept choke, `quiet_after_ms` ≤ 300.** The CH strike re-inits `KB_SLOT_HAT` with CH coefficients, so the OH's amplitude is replaced and not summed. The CH's default decay must reach −60 dBFS within about 150 ms. robodrums' `kk_k_of_ms(ms/3)` is "to −26 dB in ms", so −60 dB takes about 2.3× that: set the CH default to about 60 ms to −26 dB. Clamp CH `d_hi` so that even full DECAY stays under 250 ms to −60 dB.
-- **Accept open hat alone, `quiet_after_ms` ≥ 400.** The OH default is about 350 ms to −26 dB, about 800 ms to −60 dB.
-- **Target 808 kick 50-60 Hz after 20 ms, decay up to about 1.5 s.**
-  - Default tune 50 → 55 Hz (range 40-80 Hz).
-  - Bend: +3 semitones, falling with a 4 ms time constant, so it is within 1 Hz after 20 ms. Werner/Abel/Smith: the bridged-T's frequency settles in the first few ms.
-  - DECAY 100 → 1500 ms to −60 dB.
-  - Checked by: a one-off `build/kb/f0.py` reading `build/hbsim/sim.wav` (zero crossings 20-200 ms), measured and quoted in the PR.
-- **Target snare resonators about 238 / 476 Hz, ±10 %.** 808 mode: two sines at the default tune, at f and 2f, the second about 6 dB down with a shorter decay. Checked by an FFT of the first 50 ms in the same script.
-- **Target clap: 4 strikes about 10 ms apart, then a 100-200 ms tail.** Strikes every 441 samples, each with a 3-4 ms decay. On the 4th strike the decay switches to the tail: 150 ms at default DECAY, range 100-200 ms. The band-pass is about 1 kHz (808) or 1.2 kHz (909), with damping about 0.7. Checked by: the onsets in `sim.wav`, quoted.
-- **`[design]` voices.**
-  - **Kick 808:** a sine with bend, then a one-pole low-pass set by TONE (2-8 kHz cut-off, which takes the click's edge) and a small click (robodrums' line 100).
-  - **Kick 909:**
-    - pitch: the bend starts at +24 semitones (4×) and falls exponentially with a time constant of 25-40 ms;
-    - click: a 2 ms noise burst plus an impulse, its level set by TONE;
-    - drive: `kk_tanh` on the voice at about ×2.
-  - **Snare:** resonators plus noise high-passed by the SVF (about 2 kHz HP, 808; 909 brighter, 3-4 kHz). TONE is SNAPPY (the noise level). In 909 mode the resonators sit at about 180 / 330 Hz with a 2-semitone bend.
-  - **Hats (metal bank):**
-    - 808: the six naive squares at 205.3, 304.4, 369.6, 522.7, 540 and 800 Hz (Werner et al. ICMC 2014), summed into an SVF band-pass and high-pass at 7-10 kHz (TUNE).
-    - 909 mode: the same bank with pairs XORed (ring-mod-like) plus 20 % noise, about 1.5 kHz higher, and less damping. Synthesized, no samples.
-    - The bank runs only while a metal slot is active. Milestone 2's cymbal and cowbell read the same `mph[]`.
-  - **No float.** Checked by: cflags carry no FPU flags.
-- **`[design]` mode_808_909.** `kb_vpar_t.mode` is read at strike time. Defaults for this milestone: kick 808, snare 909, clap 808, CH and OH 909 (the spec gives kick, snare and hats; the clap and the others are left to the planner: 808). Checked by: `sim/kit.txt` plays both settings by CC 24.
-- **`[design]` midi_map.**
-  - Notes 35/36 → kick, 38/40 → snare, 39 → clap, 42/44 → CH, 46 → OH.
-  - Note 37 (rim), the toms, cymbal and cowbell are mapped now but strike nothing until milestone 2: keep them in the table, with `kb_hit` returning early for an unbuilt slot.
-  - Note off is ignored, on any channel.
-  - Velocity is linear: `amp = vel * (Q30/127)`.
-- **`[design]` accent.** Milestone 2. Leave a single `vel_gain(vel)` function that milestone 2 extends; see Risks.
-- **`[design]` controls, this milestone.**
-  - CC 7 sets `ch_vol` (100 = unity, as robodrums).
-  - CC 16 selects 0-10.
-  - CC 20-23 set tune, decay, tone and level, mapped `v*100/127`.
-  - CC 24 sets mode (<64 = 808).
-  - CC 64 is ignored.
-  - CC 123 does `kb_stop_all`. Through `stop_req`, `render` clears every `active` and the amps.
-  - Edits apply at the next strike.
-  - CC 25-30 and program change wait for their milestones.
-  - Checked by: `build/kb/cc.txt` (below) and the `all_off` phase.
-- **`[design]` panel, this milestone: the black keys only.**
-  - `HB_EV_KEY_DOWN` with k in `{1 3 5 8 10 13 15 17 20 22 25}` → instruments `{KICK SNARE CLAP CH OH CYM LT MT HT RIM COW}`, stored as the table `BLACK[11]`.
-  - The white keys and the buttons do nothing yet.
-- **`[design]` sequencer, perform, kits; milestones 2-5 (all later).** Nothing of them is built now.
+### Budgets
+- **`cpu_worst_pct = 25`.** There are 10 slots, each skipped while inactive.
+  - Per-frame cost when all are struck (estimated from the code's operations): 3 toms at about one kick each (sin, three Q30 multiplies; 909 adds a noise SVF), the rim at about half a kick, the cymbal at about one hat (SVF plus one-pole), the cowbell at about one hat. The metal bank is computed once and shared.
+  - In total about 2-2.3× milestone 1's worst case of kick + snare + clap + hat.
+  - Read milestone 1's `report.json` emu figure first. If it is ≤ 10 %, the estimate is ≤ 23 %.
+  - The gate checks the session's chord (36 38 39 42), so it barely moves. The all-11 target is the real load. Checked by: `check_module.py` emu worst block; see *Risks* for the all-11 figure.
+- **`ram_kib = 24`.** `kb_t` holds about 68 B of kit plus 10 × about 110 B of voices plus about 150 B of requests, so about 1.4 KiB. The wrapper adds about 100 B. Estimated under 2 KiB. Checked by: `report.json` RAM.
+- **`flash_kib = 64`.** The code grows by about 3-4 KiB of Thumb (estimated) and the kits add 272 B. Expect about 15-20 KiB in total. Checked by: `report.json` `.dock` size.
+- **`polyphony = 11`.** There are 11 instruments in 10 slots: the hats share one, as the spec says. Striking a slot again restarts it (`strike` resets its state). Checked by: the harness's 16-note steal test and the 8-note chord, with no stuck note.
 
-### The LEDs (milestone 1; `docs/panel.md`)
-- **Buttons:** all off, since none does anything in this milestone. SEL and HOME are the host's.
-- **Black keys:** the five built voices' keys (1 kick, 3 snare, 5 clap, 8 CH, 10 OH) glow (2), and each is lit (1) while its voice sounds (`kb_sounding()`, read in `draw()`). CH and OH share a slot, so remember which of the two struck it last. The unbuilt voices' keys (13, 15, 17, 20, 22, 25) stay off until milestone 2.
-- **White keys:** off.
-- Set only from `draw()`, only on change: keep a `shown[41]` and call `led()` when the state differs.
-- `release()` turns off every LED the module lit.
-- Checked by: `build/kb/leds.txt` (below) → `build/hbsim/sim-leds.txt`. Expect K1/K3/K5/K8/K10 at 2 after init, K1 at 1 after `kd 1` and back to 2 when the kick dies, and no ` audio` or ` bad` lines.
+### Milestone 1's checks (must still pass; accent and kits put them at risk)
+- **Kick, snare, clap and CH levels at velocity 127.** These hits are now accented. They come out +4 dB over milestone 1's unaccented 127, plus the brightening.
+  - Re-measure first, then recalibrate `VG[][]` so each accented peak sits near the middle of its window: kick about −7, snare about −8, clap about −9, CH about −13 dBFS.
+  - Check under `pc 1` and `pc 2` too, since the 909 kit changes modes.
+  - Checked by: the accept lines in `report.json`.
+- **Choke ≤ 300 ms and open ≥ 400 ms.** Accent adds about 4 dB, which takes the CH a few ms longer to reach −60 dBFS (CH t60 is about 110 ms at DECAY 50). No change to the choke itself. Checked by: the accepts `choke` and `open`.
+- **Session `note = 36`, `chord = [36, 38, 39, 42]`, `key = 1`.** Unchanged paths. The panel key strikes at velocity 99, so it is never accented.
 
-### The screen (HB_F_SCREEN)
-`kk_head(H, "KITBOX", ...)` plus `kk_params` with TUNE, DECAY, TONE and LEVEL of the selected voice, its name and "808"/"909". It is redrawn on change only, as in robodrums' `draw`.
+### This milestone's accept checks
+- **Low tom −14…−3, rim −18…−3, cowbell −18…−3, cymbal −20…−6 at velocity 127 (accented).** Set each new slot's `VG` so it peaks at about the window's middle: LT about −8, rim about −10, cowbell about −10, cymbal about −13. Checked by: each accept's `peak_dbfs`. Calibrate first with `hbsim.py` on `build/kb/new.txt`, which strikes 37, 41, 45, 48, 49 and 56 at 127, 1 s apart, each in its own phase.
+- **Snare at velocity 40 ≤ −16.**
+  - At velocity 40 there is no accent, and the linear level is 20·log10(40/127) = −10.0 dB under an unaccented 127.
+  - An accented 127 sits about 4.0 dB over the unaccented one, so velocity 40 is about 14 dB under the accented hit.
+  - With the snare at −8 accented, velocity 40 is about −22.
+  - Checked by: the accept. Keep the accented snare at or below −10 + 14 = −4 so this holds; it does with margin.
+- **909 kit kick (`pc 1`) at 127: −12…−3.** The 909 kick is milestone 1's voice; `VG[KICK][1]` is calibrated with the accent on. Checked by: the accept.
+- **TIGHT kit (`pc 3`) kick quiet ≤ 600 ms.**
+  - TIGHT's kick is 808 with DECAY 20: `expo(150, 1500, 20)` = about 240 ms to −60 dB of its own peak.
+  - From about −8 dBFS that reaches −60 dBFS in about 210 ms. The low-pass and the click die sooner.
+  - Even accented, about 350 ms of margin.
+  - Checked by: the accept `quiet_after_ms`.
 
-### The card (`catalog.json`)
-- **Its one point:** "an 808/909-style drum machine whose every voice is synthesized, each switchable between the two machines".
-- **`description`:** 140-200 characters. Hold its wording to what is built so far; the step sequencer is named only from milestone 3. The `more` field lists the voices built.
-- **`save`:** 60-200 characters. For now, say nothing is saved yet; milestone 5 rewrites it.
-- **Other fields:**
-  - `voices`: `"11 drum voices (5 in this build)"`;
-  - `tags`: `["drums", "vintage"]`;
-  - `kind`: `analog`;
-  - `accent`: a colour not robodrums' red, e.g. `#ff7a1a`.
-- Checked by: report check "card".
+### Targets
+- **`[[targets]]` CPU, all 11 struck: about 20 % (≤ 25).** fm1-emu in the check plays only the session (note, chord, key), so all 11 cannot be measured there unless the check's emu run allows another chord.
+  - Report the gated chord's figure as *measured*.
+  - Report the all-11 figure as *estimated* from the per-voice costs above, scaled from milestone 1's measured figure.
+  - In `hbsim.py` the CPU cannot be read; use it only for correctness of all 11 at once (`build/kb/all11.txt`: all 11 struck in one ms, then 3 s).
+- **Metal voices near 205, 304, 370, 523, 540 and 800 Hz (cowbell 540 and 800), ±5 %.** These are `METAL_HZ[]`, already set; the cowbell reads `mph[4]` and `mph[5]`. Checked by: a one-off FFT of the cowbell phase of `build/hbsim/sim.wav`, with its script under `build/`, quoted as *measured*.
+- **Accent: 4-6 dB over the same hit at velocity 99 (±1 dB), and brighter.**
+  - Gain: `vg = vel·(Q16/127)`, times `ACC = 103 872` (Q16, +4.0 dB) when vel ≥ 100.
+  - So velocity 100 accented is +4.1 dB over 99, and 127 accented is +6.2 dB over 99. Velocity stays linear inside both ranges, as `midi_map` says.
+  - Brighter, in `strike()` (constants estimated, set by ear):
+    - 808 kick: click ×1.5 and tone low-pass up an octave.
+    - 909 kick: sweep from 5× instead of 4× (`bend = inc0*4`).
+    - Snare: SNAPPY noise ×1.4.
+    - Clap: band-pass ×1.15.
+    - Hats and cymbal: SVF `fd` ×0.85 (less damped, more ring) and +500 Hz.
+    - Toms: bend +1 semitone.
+    - Rim: click ×1.5.
+    - Cowbell: fast stage ×1.3.
+  - Checked by: `hbsim.py` with `build/kb/accent.txt`, which plays the snare, the kick and the CH each at 99, 100 and 127 in separate phases. Read the peaks from `sim.json`, and give the dB differences as *measured* in the pull request.
+  - The accent target is ±1 dB around 4-6. 127 at +6.2 is inside that. If kk_out's tanh compresses the 127 hit under +4 − 1, lower `VG` rather than the accent.
+- **The kits, by ear.** These go to the maintainer through `sim/kit.txt` and `sim/perform`'s later kit run. This round's pull request names it *hardware-unverified*, to be listened to.
+
+### Design
+- **`[design] voices`, the new ones:**
+  - **Toms (LT, MT, HT; one render body, three slots).**
+    - 808: a decaying sine (the bridged-T pinged, as the kick) with a pitch drop of +2 semitones, τ 8 ms. Tune ranges LT 70-110, MT 105-165, HT 150-240 Hz (defaults about 88, 130 and 190 Hz; estimates in the 808's range, set by ear). DECAY gives t60 150-900 ms (808) or 120-700 ms (909).
+    - 909: a +4-semitone drop with τ 15 ms, plus noise low-passed by the SVF at about 2× the tone's pitch. The noise's level is TONE, its decay τ about 30 ms.
+  - **Rim.**
+    - 808: a short high resonator, a sine at about 1.7 kHz (TUNE 1.2-2.4 kHz), with a t60 of 15-60 ms (DECAY) and a click.
+    - 909: brighter, with a second sine at ×2.3 (`ph2`/`amp2`) and a 3 ms burst of high-passed noise.
+  - **Cowbell (no 808/909 difference; the spec's list leaves it out).**
+    - Squares 4 and 5 of the bank (540 and 800 Hz), summed, through an SVF band-pass at 0.8-2.5 kHz (TONE, Q about 2).
+    - Two-stage level: `amp` from 0.6, τ 10 ms (the strike), plus `amp2` from 0.4, t60 250-900 ms (DECAY). The output is `y·(amp + amp2)`.
+  - **Cymbal.**
+    - 808: the six squares' plain sum through an SVF band-pass at 3.5-6 kHz (TUNE; lower than the hats'), then a one-pole high-pass at 2.5 kHz. Its t60 is 800-3500 ms (DECAY). TONE is the damping (wider band, darker).
+    - 909: the ring-modulated sum plus 20 % noise, +2 kHz, and `fd` ×0.7 (brighter and more metallic).
+    - Cited as Werner et al. ICMC 2014 (the bank and bands; the values are estimates in its spirit).
+  - **Metal bank in `kb_render`.** It runs while `vo[KB_S_HAT]`, `vo[KB_S_CYM]` or `vo[KB_S_COW]` is active. Compute the bit word `b` once, then both sums:
+    - `m808 = (2·popcount(b) − 6)·Q20/8`;
+    - `m909 = (that + the XOR pairs)·Q20/12 + nz/5`.
+    - The hat and the cymbal each pick theirs by their own `mode`, and the cowbell builds its own from bits 4 and 5.
+    - This replaces the hat-only branch without changing the hat's sound (same formulas).
+- **`[design] mode_808_909`.** CC 24 already sets `mode` per instrument; the new voices read it at strike. The cowbell ignores it. Checked by: `sim/kit.txt` (`pc 0` vs `pc 1`).
+- **`[design] midi_map`.** The `GM[]` table already maps 37, 41, 43, 45, 47, 48, 50, 49, 51, 56 and 57. Removing the `KB_BUILT` gate in `kb_hit` makes them all sound. Note off is still ignored. Checked by: `sim/kit.txt` in `sim.json`, where every note's phase has a peak and the harness finds no stuck note.
+- **`[design] accent`.** As in the targets above: `kb_hit(d, ins, vel)` records vel, and `strike()` derives `acc = vel >= 100`. The step accent and the 909's global accent level are milestones 3 and 4. Keep `ACC` as one named constant so milestone 4 can make it a kit-level setting without tearing anything down.
+- **`[design] kits`.**
+  - `KITS[0]` 808: every voice mode 0, defaults 50/50/50/80.
+  - `KITS[1]` 909: every voice mode 1.
+  - `KITS[2]` HYBRID: modes 0 for kick, toms, rim and cymbal; 1 for snare, clap, CH and OH.
+  - `KITS[3]` TIGHT:
+    - kick 808 with DECAY 20;
+    - snare, clap and toms with DECAY about 25;
+    - OH with DECAY 25 and cymbal with DECAY 10 (the cymbal cut);
+    - every level about 65 (about −1.8 dB under 80);
+    - 909 hats, 808 toms.
+  - Program change 0-3, or the PRESETS encoder (delta, clamped 0-3), copies the kit into `kb.kit`. CC 20-24 then edit `kb.kit`, the playing kit, as the spec says. The edits are lost on the next program change; saving is milestone 5.
+  - `kb_init` loads HYBRID: it matches the design's default (kick 808, snare and hats 909). This changes the clap's default from milestone 1's 808 to 909; say so in the pull request.
+  - The kit's name (`"808"`, `"909"`, `"HYBRID"`, `"TIGHT"`) goes in `kit.name`, shown by `kk_head`.
+  - Checked by: the 909 and TIGHT accepts, and `sim/kit.txt`.
+- **`[design] controls`, this round.**
+  - Add program change.
+  - CC 16 0-10 and CC 20-24 now reach every voice.
+  - CC 7, CC 64 (ignored) and CC 120/123 are unchanged.
+  - CC 25-30 wait for their milestones.
+  - Checked by: `build/kb/cc.txt` from milestone 1, extended to all 11 voices (select, strike, CC 24 127, strike, DECAY and TONE at 0 and at 127). Every peak must stay under −3 dBFS, with no stuck note and no UBSan line.
+- **`[design] panel`, this round.**
+  - The black keys only: all 11 strike at velocity 99 (never an accent) and select their voice.
+  - The white keys, K1-K4, PLAY, ENV, FX and SEQ stay milestone 3's.
+  - The PRESETS encoder steps the kit.
+
+### The LEDs (`docs/panel.md`; from `draw()` only, on change, via `shown[]`)
+- All 11 black keys (1 3 5 8 10 13 15 17 20 22 25) glow (2), and the selected voice's key is lit (1). These are the spec's states.
+- White keys and buttons are off: nothing on them does anything yet. PRESETS is an encoder and has no LED.
+- `release()` turns off every LED that is on (unchanged).
+- Checked by: `hbsim.py` with `sim/leds.txt`. In `build/hbsim/sim-leds.txt`:
+  - after init, K1 is 1 and K3 … K25 are 2;
+  - after `kd 20`, K20 is 1 and K1 is 2;
+  - after `cc 16 10`, K25 is 1.
+
+### The card (`catalog.json`, `docs/catalog.md`)
+- **Its one point is unchanged:** an 808/909-style drum machine whose every voice is synthesized, each switchable between the two machines.
+- **`description` (140-200 characters):** now "eleven voices … four kits". For example: "An 808 and 909 style drum machine, every voice synthesized: eleven voices from kick to cowbell, each switchable between the two machines, with accent and four kits." Count the characters.
+- **`more`:** list all 11 voices and their GM notes. Add the accent (velocity 100 or more) and the four kits by program change 0-3 or PRESETS, and say that editing a voice edits the playing kit. The step sequencer is still "in a later version".
+- **`voices`:** `"11 drum voices"`.
+- **`save`:** unchanged in sense ("nothing is saved yet"); keep it within the page's length.
+- Checked by: the card check in `report.json`.
 
 ## Steps
-1. **Skeleton that sounds.** Write `module.cfg`, the engine with the instrument layout, `kb_hit`, `kb_render` with only the 808 kick, and the wrapper mapping notes 35/36 and black key 1 to it. Then run `check_module.py`: build, harness and emu must pass, and the kick accept must read −12…−3.
-2. **Snare (808 and 909, SNAPPY) and clap (4 bursts plus tail).** Map them to notes 38/40/39 and keys 3/5. Then run `hbsim.py` with `build/kb/hits.txt`, the snare and clap at velocity 127 then 60, 600 ms apart, and read `sim.json` peaks. Then run `check_module.py`.
-3. **Metal bank, then the hat slot with CH/OH and the choke.** Map them to notes 42/44/46 and keys 8/10. Then run `check_module.py`: the CH level, choke and open accepts.
-4. **909 kick and the 808/909 switch on every built voice.** Add CC 16, 20-24, 7 and 123. Then run `hbsim.py` with `build/kb/cc.txt`, which for each built voice selects it (CC 16), strikes it, sets CC 24 to 127 and strikes it again, then turns DECAY and TONE to 0 and to 127. Check that the peaks stay under −3 dBFS everywhere and nothing sticks, and that the 909 kick at velocity 127 is −12…−3 (it is milestone 2's accept through program change 1, but the voice is built now).
-5. **LEDs and screen.** Run `hbsim.py` with `build/kb/leds.txt`: `kd 1`/`ku 1`, `kd 8`, `kd 10`, then `end`. Read `sim-leds.txt`.
-6. **Targets.** Measure the kick's f0 and decay, the snare's resonators and the clap's gaps from `sim.wav` (a one-off script under `build/`), and quote them as *measured*. Write `sim/kit.txt`: every built voice's GM notes at 127 then 60, 600 ms apart, in 808 then in 909 via CC 16/24.
-7. **Card, then the full `check_module.py`.** The PR quotes the LED lines, the accept values and the CPU figure, and says "hardware-unverified".
+1. **Measure the start point.** Run `check_module.py` on the untouched module. Record milestone 1's peaks and its emu worst block from `report.json`; they are the base of the CPU estimate.
+2. **Accent.**
+   - Add `ACC` and `acc` in `strike()`: the gain plus the brightening on the five built voices.
+   - Remove the `KB_BUILT` gate, but leave the new instruments' `strike` cases as `default: return` until each is written.
+   - Run `hbsim.py` with `build/kb/accent.txt` (above), then recalibrate `VG` for the kick, snare, clap and hats.
+   - Then run `check_module.py`: milestone 1's accepts and the snare at velocity 40.
+3. **Kits.**
+   - Add `KITS[4]`, `kb_load_kit`, and the init load (HYBRID).
+   - Add `0xC0` in `midi()` and PRESETS in `ui()`.
+   - Run `hbsim.py` with `build/kb/pc.txt`: `pc 0`…`pc 3`, each followed by 36, 38 and 42 at 127. Confirm that `pc` reaches `midi()` (the kick's sound changes between `pc 0` and `pc 1`).
+   - Then run `check_module.py`: the 909 and TIGHT accepts.
+4. **Toms (one body, three slots, 808 and 909).** Run `hbsim.py` with `build/kb/new.txt` restricted to 41, 45 and 48, both modes, and calibrate `VG` for the toms. Then run `check_module.py`.
+5. **Rim (808 and 909).** Same as step 4, with note 37.
+6. **The metal bank shared, then the cowbell and the cymbal (808 and 909).**
+   - Run `hbsim.py` with `build/kb/new.txt` (56, 49) and with `cc.txt`. Confirm that the hats' peaks did not move (within 0.2 dB of step 2).
+   - Measure the cowbell's 540/800 Hz from `sim.wav` (a one-off script under `build/`).
+   - Then run `check_module.py`.
+7. **All 11 at once.**
+   - Run `hbsim.py` with `build/kb/all11.txt`: no sample beyond full scale, no UBSan line, every voice quiet in time.
+   - Run `check_module.py` for the emu worst block.
+   - Write the all-11 CPU estimate in the pull request.
+8. **Panel and screen.** All 11 black keys and the kit name on the screen. Run `hbsim.py` with `sim/leds.txt` and read `sim-leds.txt`.
+9. **Pieces and card.**
+   - Rewrite `sim/kit.txt` and run it (`hbsim.py modules/kitbox modules/kitbox/sim/kit.txt`).
+   - Update `catalog.json`.
+   - Run the full `check_module.py`.
+   - The pull request quotes:
+     - every accept value (*measured*, from `report.json`);
+     - the accent dB differences and the metal frequencies (*measured*, by the named scripts);
+     - the all-11 CPU figure (*estimated*);
+     - "hardware-unverified".
 
 ## Risks
-- **The accent's headroom (commits milestone 2).** Milestone 2 adds about +5 dB over the velocity-99 level for velocity ≥100. Linear velocity 99 is −2.2 dB under 127, so an accented hit at 127 ends up about +2.8 dB over this milestone's unaccented one. The level targets above (kick about −8, snare −9, clap −10, CH −13) leave room for that inside each accept's max. The snare at velocity 40 then sits about 10 dB under its 127 level, about −19, which meets milestone 2's ≤ −16. Measure the peaks in step 2 and keep at least 3.5 dB under each max.
-- **`kk_out`'s tanh** compresses peaks above about −6 dBFS. The kick's measured peak may sit below the linear estimate, so calibrate it by measurement.
-- **The choke vs. a click.** Replacing the OH's amplitude can click. The CH's own attack masks it; if `sim.wav` shows a step, ramp the old amplitude down over 32 samples.
-- **SVF near 10 kHz.** The Chamberlin SVF becomes unstable near fs/6. Clamp the coefficient as robodrums does (0.9 Q30), keep the hat's TUNE range at or below 10 kHz, and watch UBSan overflow warnings.
-- **Naive squares alias.** Up to 800 Hz fundamentals, the aliases land among the hat's own metallic partials. Accept that, and do not add bleps (6 per frame would cost CPU).
-- **Commits later milestones to:** the CC 16 instrument order as the engine's index; the shared metal bank (the cymbal and cowbell read it); the per-voice `mode` byte; `kb_kit_t` as the kit (milestone 2's four kits are four constant `kb_kit_t`). TIGHT's kick has to be quiet within 600 ms, so keep the kick's DECAY range starting at about 150 ms to −60 dB.
-- **CPU at 11 voices (milestone 2's target, about 20 %).** It is not measured yet. Record this milestone's worst block in the PR so milestone 2 can estimate from it.
+- **Headroom after the accent.**
+  - Every velocity-127 accept is now accented, so the hits are +4 dB louder than milestone 1 measured.
+  - Hitting the windows' maxima (−3, or −6 for the hats and cymbal) through `kk_out`'s tanh is the likeliest failure. Recalibrate `VG` in step 2, before anything new is added.
+  - The snare's window is the tightest pair: the accented hit must be ≥ −14 and velocity 40 ≤ −16. The 14 dB between them leaves room only if the accented snare is ≤ −4, so aim at −8.
+- **The accent target's reading.** "The same hit at velocity 99" is read here as velocity 100…127 accented against 99, which gives +4.1…+6.2 dB. If the maintainer means only 127 against 99 at +5, `ACC` would be +2.8 dB. That is one constant and would change no accept; the measured figures in the pull request let them judge.
+- **CPU with all 11.** The estimate is 2-2.3× milestone 1. If milestone 1 measured over about 11 %, the all-11 figure may pass the 20 % target and approach 25.
+  - First levers: run the cymbal's and cowbell's SVF only while active (already the case); compute the 909 ring sum only if a 909 metal voice sounds; use one shared tom body without a per-frame `switch` on mode.
+  - The gate itself (the session chord) is unlikely to fail.
+- **The cymbal's long tail.** With a t60 up to 3.5 s it is the slowest voice to stop. The harness's sixteen-note test and the "quiet 4 s later or falling 3 dB/s" rule allow it, and the spec's cymbal accept has no time. Keep the cymbal's DECAY range at most about 3.5 s.
+- **Clap default change.** HYBRID makes the default clap 909, where milestone 1 used 808. That is within the spec (the default names only the kick, snare and hats), but the maintainer heard the 808 clap; say so.
+- **`pc` in the harness.** If `hb_host_sim.c` sends program change other than through `midi()` (status 0xC0), check how it is delivered before step 3, and handle it in that entry point.
+- **Commits later milestones to:**
+  - `strike(d, ins, vel, acc)` is the one entry for a strike. Milestone 3's step accent and milestone 4's flam (a softer second hit) call it with their own `vel`/`acc`.
+  - `kb.kit` is the playing kit, copied from `KITS[]`. Milestone 5 saves `kb.kit` (68 B) beside the patterns.
+  - `ACC` becomes milestone 4's 909 global accent level.
+  - The PRESETS encoder is the kit's.
 
 ## Stop if
-- A voice can meet its level accept only by changing a tolerance or the session. Report the measured peak instead.
-- The choke cannot reach ≤ 300 ms without the CH being inaudibly short (under about 30 ms to −26 dB).
-- The 808 kick cannot hold 50-60 Hz after 20 ms while also decaying up to 1.5 s, or the build needs float, a 64-bit division, or anything from a Roland ROM or sample.
-- `$FM1_DOCK/tools/hbmod.py` does not put `modules/lib` on the include path for a factory module, and the only way round it would be a `-I` to fm1-dock in `cflags` or a change to `tools/` or `sdk/`.
+- An accept window (velocity 127 accented) cannot be met together with the snare at velocity 40 ≤ −16 and an accent of at least 3 dB (the target's 4 − 1). Report the measured peaks; do not move a tolerance or change the session.
+- The all-11 load drives the session's emu worst block over 25 %, and the levers above do not bring it back without dropping a voice.
+- TIGHT's kick cannot be quiet within 600 ms while still sounding like a kick (DECAY at 0 still too long), or the cymbal cannot meet −20…−6 with a tail that stops under the harness's stuck-note rule.
+- A voice would need float, a 64-bit division, or any ROM, sample or factory data.

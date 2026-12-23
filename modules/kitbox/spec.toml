@@ -1,6 +1,6 @@
 # The spec the maintainer approved: joakimeriksson/fm1-dock-mf#24, comment 7715615488 (edited 2026-12-19T13:00:05Z), agent-ready by joakimeriksson 2026-12-19T13:03:28Z
 # sha256 of the TOML below: c015f33db3370840f50241221e172201c5191deb38754b4d4673a87881936601
-# milestone: 1 of 5, voices
+# milestone: 2 of 5, kit
 [module]
 name = "KITBOX"           # proposed names: KITBOX (recommended), BOOMTIK, DRUMSYN. None of them is Roland's
 dir = "kitbox"
