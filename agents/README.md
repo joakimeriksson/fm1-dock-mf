@@ -35,7 +35,18 @@ max_run_usd = 50                                # a spec's [budget] <role>_run a
 daily_usd = 60                                  # the day's ceiling, over $FACTORY_DAILY_USD     [$FACTORY_DAILY_USD, 40]
 clarify_usd = 6                                 # one clarification session's triage runs, all together   [6]
 clarify_rounds = 4                              # its triage runs at most, retries included (1-10)        [4]
+# fewer stops (optional; none: the factory asks and stops, as it always did):
+default_after_h = 4                             # a question unanswered this long takes its recommended default [none]
+listen_stops = false                            # a listen milestone is said, and the next one is built meanwhile [true]
 ```
+
+**Fewer stops** are the operators' to allow, here and nowhere else. With `default_after_h`, a planner's, builder's,
+fixer's or reviewer's question left unanswered that many hours takes the recommended answer it came with: the
+factory says so once where it asked, and the work goes on. A question whose answer changes the approved spec, or
+one without a recommended answer, still waits. With `listen_stops = false`, the factory says on the request that a
+listen milestone is ready to listen to and builds the next one meanwhile; a must fix open after the review rounds,
+a milestone that redefines an earlier target and a spent budget still stop it. Your verdict (`accept --listened`)
+and `next-round` stay how you change course.
 
 **A round's budget is in its spec.** An approved spec may have a `[budget]` (triage proposes one; the operator edits
 it like any part of the spec, before adding `agent-ready`):
@@ -269,6 +280,9 @@ the answers among them. A should fix or a question alone starts no later round.
    agent runs while one is open; an answer that changes the spec waits for `agent-ready` again.
 2. Then one fixer run gets the must-fix and should-fix findings and the answers (between `<review>` and `<answers>`
    tags), under the round's approval and budget like any fixer run: the review starts it, it never authorizes it.
+   A finding about the pull request's description is the fixer's too: what follows a line
+   `## The pull request's account` in its comment replaces the description's account (the dispatcher's table
+   under it stays), with or without a change to the module.
 3. Its change is committed, checked again here and pushed as the CI fixer's is. CI runs, and the reviewer reviews
    the new commit; that review is posted, and starts the next round if a must fix is still open and a round is
    left, else nothing more: "the review rounds are used", or "no must fix is left".

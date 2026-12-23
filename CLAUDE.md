@@ -76,7 +76,8 @@ Effects, BLUETOOTH, BIG SCREEN, stages and packs are built and sized only for no
 was checked with what: the module's, the factory's and fm1-dock's commits, fm1-live's hash, the toolchain, the
 harness image, and a SHA-256 of every file the check made.
 
-`tools/hbsim.py modules/NAME [SCRIPT]` runs levels 2-3 alone, in seconds. Write your own script in its format
+`tools/hbsim.py modules/NAME [SCRIPT]` runs levels 2-3 alone, in seconds. `tools/measure.py OUT level|f0|peaks|onsets|decay`
+measures its render (a spec's `[[targets]]` that the check does not: name the command with the figure). Write your own script in its format
 (`sdk/host/hb_host_sim.c` lists the commands) to test a feature while you work; keep its output under `build/`.
 `tests/broken/` holds ten modules broken on purpose, one bug each: three the harness catches (`nan`, `overflow`,
 `stuck`) and seven against a spec (`octave`, `quiet`, `carry`, `fat`, `bloat`, `slow`, `drift`), plus `control`, the same synth

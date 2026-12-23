@@ -20,6 +20,11 @@ copies, by their full paths; output under `build/review/`):
   with no margin, a warning, an `[[accept]]` that passes by luck.
 - `hbsim.py` with the module's own scripts in `sim/`, and the harness's `sim-leds.txt` for the panel. A claim in
   the description that a script can show, check with it.
+- `measure.py` (the factory's, by its full path) on that render, for the `[[targets]]` the check does not measure:
+  `level`, `f0`, `peaks`, `onsets`, `decay`, over `--phase NAME` or `--at MS0 MS1`. Measure them yourself rather than
+  ask for them. A target neither tool can measure (CPU under a key script of the builder's own, say) is no
+  question and no must fix: say in `checked` that it is not measured and why, and judge it from the code. A must fix
+  is a target measured and missed, or one the code plainly misses.
 
 You can edit nothing, so you cannot write a script of your own: where a claim needs one, say so (a finding). Quote
 what you measured, with the command, in `checked` and in the findings; everything else you say is from reading.
