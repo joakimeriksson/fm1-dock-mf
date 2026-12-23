@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# KITBOX's accent on the closed hat, five times over: velocity 99, 100 and 127, 300 ms apart, in the 808 kit
+# (phases hN_99, hN_100, hN_127) and then the 909 kit (HN_...). The metal bank's six squares stand at another
+# phase at each strike (fixed by the strike's place in this script), so one hit's peak varies by about 2 dB: the
+# order of the three turns round each time, and the accent is read from the means of sim.json's five phase peaks
+0 phase lead
+100 pc 0
+500 phase h1_99
+500 on 42 99
+800 phase h1_100
+800 on 42 100
+1100 phase h1_127
+1100 on 42 127
+1400 phase h2_100
+1400 on 42 100
+1700 phase h2_127
+1700 on 42 127
+2000 phase h2_99
+2000 on 42 99
+2300 phase h3_127
+2300 on 42 127
+2600 phase h3_99
+2600 on 42 99
+2900 phase h3_100
+2900 on 42 100
+3200 phase h4_99
+3200 on 42 99
+3500 phase h4_100
+3500 on 42 100
+3800 phase h4_127
+3800 on 42 127
+4100 phase h5_100
+4100 on 42 100
+4400 phase h5_127
+4400 on 42 127
+4700 phase h5_99
+4700 on 42 99
+5000 pc 1
+5100 phase H1_99
+5100 on 42 99
+5400 phase H1_100
+5400 on 42 100
+5700 phase H1_127
+5700 on 42 127
+6000 phase H2_100
+6000 on 42 100
+6300 phase H2_127
+6300 on 42 127
+6600 phase H2_99
+6600 on 42 99
+6900 phase H3_127
+6900 on 42 127
+7200 phase H3_99
+7200 on 42 99
+7500 phase H3_100
+7500 on 42 100
+7800 phase H4_99
+7800 on 42 99
+8100 phase H4_100
+8100 on 42 100
+8400 phase H4_127
+8400 on 42 127
+8700 phase H5_100
+8700 on 42 100
+9000 phase H5_127
+9000 on 42 127
+9300 phase H5_99
+9300 on 42 99
+9600 end

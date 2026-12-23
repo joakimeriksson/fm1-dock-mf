@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# KITBOX's accent on the closed hat, with sim/hats100.txt and sim/hats127.txt: ten hits 300 ms apart in the 808
+# kit (phases a1-a10) and ten in the 909 kit (b1-b10), here at velocity 99. A hat sounds as long at any velocity,
+# so the metal bank's six squares stand at the same phase at the Nth hit of each of the three scripts: the ratio of
+# phase peaks, hit by hit, is the accent alone (its gain and its brighter band), without the squares' phase in it
+0 phase lead
+100 pc 0
+500 phase a1
+500 on 42 99
+800 phase a2
+800 on 42 99
+1100 phase a3
+1100 on 42 99
+1400 phase a4
+1400 on 42 99
+1700 phase a5
+1700 on 42 99
+2000 phase a6
+2000 on 42 99
+2300 phase a7
+2300 on 42 99
+2600 phase a8
+2600 on 42 99
+2900 phase a9
+2900 on 42 99
+3200 phase a10
+3200 on 42 99
+3500 pc 1
+3600 phase b1
+3600 on 42 99
+3900 phase b2
+3900 on 42 99
+4200 phase b3
+4200 on 42 99
+4500 phase b4
+4500 on 42 99
+4800 phase b5
+4800 on 42 99
+5100 phase b6
+5100 on 42 99
+5400 phase b7
+5400 on 42 99
+5700 phase b8
+5700 on 42 99
+6000 phase b9
+6000 on 42 99
+6300 phase b10
+6300 on 42 99
+6600 end

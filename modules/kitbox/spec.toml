@@ -1,0 +1,694 @@
+# The spec the maintainer approved: joakimeriksson/fm1-dock-mf#24, comment 7715615488 (edited 2026-12-19T13:00:05Z), agent-ready by joakimeriksson 2026-12-19T13:03:28Z
+# sha256 of the TOML below: c015f33db3370840f50241221e172201c5191deb38754b4d4673a87881936601
+# milestone: 2 of 5, kit
+[module]
+name = "KITBOX"           # proposed names: KITBOX (recommended), BOOMTIK, DRUMSYN. None of them is Roland's
+dir = "kitbox"
+kind = "module"
+base = "$FM1_DOCK/modules/robodrums"   # nine struck integer voices, kk_dsp/kk_seq, rows of steps, MIDI clock (kk_xclk_t), engine apart from wrapper
+
+[reference]
+what = "Roland TR-808 (1980): every voice analog, bridged-T resonators, six-square metal voices. Roland TR-909 (1983): analog kick, snare, toms and clap, 6-bit ROM hats and cymbals (here synthesized instead). Both have an x0x step sequencer with accent, and the 909 adds shuffle and flam"
+source = "published circuit analyses only: K. J. Werner, J. S. Abel, J. O. Smith, 'A Physically-Informed, Circuit-Bendable, Digital Model of the Roland TR-808 Bass Drum Circuit' (DAFx-14); K. J. Werner et al., 'The TR-808 Cymbal: a Physically-Informed, Circuit-Bendable, Digital Model' (ICMC 2014); G. Reid, 'Synth Secrets' parts 35-37 and 41-43 (Sound On Sound, 2002), on the 808/909 kick, snare, clap, hats and cowbell; the TR-808 and TR-909 owner's manuals for behaviour (accent, shuffle, flam, chaining). No code from them"
+licence = "n/a: the algorithms are written from the papers. robodrums' engine (GPL-3.0-only, fm1-dock) may be reused"
+
+[budgets]                  # enforced
+cpu_worst_pct = 25         # the request aims at about 20 % (a target below); 25 is the gate so a band still fits
+ram_kib = 24               # robodrums-sized: 11 voices of about 80 B plus 16 patterns of about 120 B
+flash_kib = 64
+polyphony = 11             # one voice per instrument; a voice struck again restarts. Open and closed hat share one (the choke)
+
+[session]                  # the notes the check's standard tests play: a drum machine has no C4 and no C E G
+note = 36                  # the kick: the single note, and the one held under CC64
+chord = [36, 38, 39, 42]   # kick, snare, clap, closed hat struck together: all there from milestone 1
+key = 1                    # black key 1 (F#3) strikes the kick from milestone 1 and selects and strikes it from milestone 3
+why = "a drum machine: only its GM drum notes and its black keys sound"
+
+[design]
+voices = "kick 808: a pinged resonator (decaying sine with a short pitch drop) and a tone low-pass. Kick 909: a sine swept down from about 4x, a click, soft drive. Snare: two resonators (808 about 238 and 476 Hz) plus high-passed noise, with SNAPPY (the noise level). Clap: band-passed noise (about 1 kHz) struck 4 times about 10 ms apart, then a tail of about 100-200 ms. Hats and cymbal: six squares at the 808's unrelated pitches (about 205, 304, 370, 523, 540 and 800 Hz), summed and band-passed (hats about 7-10 kHz, cymbal lower and longer); the 909 flavour is brighter and more metallic, all synthesized. Toms: resonators with a pitch drop (909: plus a little noise). Rim: a short high resonator click. Cowbell: two squares (about 540 and 800 Hz), band-passed, two-stage decay. Integer DSP as in robodrums, no float"
+mode_808_909 = "a per-voice switch where the two machines differ (kick, snare, clap, toms, hats, cymbal, rim). Default 808 for the kick, 909 for the snare and hats"
+midi_map = "GM drums: 36 kick, 37 rim, 38 snare, 39 clap, 41 low tom, 45 mid tom, 48 high tom, 42 closed hat, 46 open hat (42 chokes 46), 49 cymbal, 56 cowbell. Also 35 kick, 40 snare, 43/47/50 toms, 44 closed hat, 51/57 cymbal. Note off is ignored. Velocity sets the level linearly; velocity of 100 or more plays as an accent"
+accent = "an accent per step (and velocity >= 100): about +5 dB and a brighter, harder hit (the kick's sweep, the snare's snappy). The 909's global accent level is set in milestone 4"
+controls = "CC 7 master volume; CC 16 selects a voice (0-10 in GM order kick, rim, snare, clap, LT, MT, HT, CH, OH, cym, cow); CC 20/21/22/23 set the selected voice's tune, decay, tone and level; CC 24 sets its 808/909 switch (<64 808); CC 25 shuffle (0 = straight, 127 = 75 %); CC 26 flam spacing; CC 27 ratchet, CC 28 Euclidean fill, CC 29 mute, CC 30 probability of the selected voice (milestone 5); program change 0-3 the kit (milestone 2); CC 64 ignored (drums); CC 123 stops every voice"
+panel = "HB_F_PANEL, by docs/panel.md. White keys (0 2 4 6 7 9 11 12 14 16 18 19 21 23 24 26) are steps 1-16 of the selected voice. A set step glows, an accented step is lit while ACCENT entry is on, and the playhead is lit. The 11 black keys (1 3 5 8 10 13 15 17 20 22 25) select a voice (kick, snare, clap, CH, OH, cym, LT, MT, HT, rim, cow): all glow, the selected one is lit, and pressing one also plays it. K1-K4 set tune, decay, tone and level of the selected voice. PLAY (12) starts and stops, lit while running. ENV toggles accent entry, lit while on. FX toggles the voice's 808/909 switch, lit on 909. SEQ opens the pattern page (milestone 4): the white keys pick a pattern, and a held pattern key plus another sets a chain. LEDs come from the main loop only and are all off at release()"
+kits = "four kits, program change 0-3 (and the PRESETS encoder): 808 (every voice on its 808 setting), 909 (909 settings: the 909 kick, snare, clap and the brighter hats), HYBRID (808 kick and toms, 909 snare, clap and hats) and TIGHT (shorter decays, the kick's tail and the cymbal cut, levels lower, for a band beside a bass). A kit is each voice's 808/909 switch, tune, decay, tone and level; editing a voice edits the playing kit"
+perform = "RATCHET: hold SEL and press a white key: that step plays 1, 2, 3 or 4 even hits within its 16th (each press goes to the next; the step is set if it was not), the step's LED blinks between lit and glowing while it has more than one; CC 27 sets every set step of the selected voice to 1-4 hits (0-31 1, 32-63 2, 64-95 3, 96-127 4). EUCLID: CC 28 = k (0-16) fills the selected voice's 16 steps with k hits spread as evenly as Bjorklund's algorithm spreads them, the first on step 1 (0 clears the voice); on the panel, SEQ held and K1 turned. PROBABILITY: CC 30 sets the chance that each set step of the selected voice plays (127 always, 64 about half, 0 never), from a generator seeded the same at init, so a run repeats; on the panel, SEQ held and K2 turned. MUTE: ARP mutes or unmutes the selected voice, CC 29 >= 64 mutes it, a muted voice's black key is off (not glowing); a muted voice is still struck by MIDI notes. SAVE: SAVE stores the playing pattern bank and the kit's edits (the host's save, as robodrums), loaded again at init"
+sequencer = "16 steps per pattern, at least 8 patterns, chained (up to 16 entries). Internal tempo 120 BPM by default (40-250). MIDI clock in: FA start, FB continue, FC stop, 24 PPQN. Shuffle delays every even 16th. Flam per step: a second hit 10-40 ms (CC 26) after the first, softer"
+
+[[milestones]]
+name = "voices"
+what = "kick (808 and 909), snare, clap, closed and open hat with choke, played over MIDI on the GM map, with the CCs above, and struck from the panel's black keys (the voice keys of the design's panel; the rest of the panel comes in milestone 3)"
+listen = true
+
+[[milestones]]
+name = "kit"
+what = "toms (low, mid, high), rim, cowbell, cymbal, and accent (velocity >= 100) on every voice; the four kits (808, 909, HYBRID, TIGHT) by program change"
+
+[[milestones]]
+name = "steps"
+what = "the panel: voice select on the black keys, 16 steps on the white keys with playhead LEDs, K1-K4, PLAY, accent entry, 808/909 toggle, internal tempo"
+listen = true
+
+[[milestones]]
+name = "patterns"
+what = "8+ patterns, chaining, shuffle, flam, MIDI clock in (start, continue, stop)"
+
+[[milestones]]
+name = "perform"
+what = "ratchets per step, Euclidean fill, step probability, mute per voice; patterns and kits saved and recalled"
+
+# ---- milestone voices ----
+[[accept]]
+kind = "measure"
+what = "kick level, velocity 127"
+milestone = "voices"
+measure = "peak_dbfs"
+phase = "hit"
+min = -12.0
+max = -3.0
+script = """
+0 phase lead
+500 on 36 127
+500 phase hit
+600 off 36
+2500 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "snare level, velocity 127"
+milestone = "voices"
+measure = "peak_dbfs"
+phase = "hit"
+min = -14.0
+max = -3.0
+script = """
+0 phase lead
+500 on 38 127
+500 phase hit
+600 off 38
+2000 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "clap level, velocity 127"
+milestone = "voices"
+measure = "peak_dbfs"
+phase = "hit"
+min = -16.0
+max = -3.0
+script = """
+0 phase lead
+500 on 39 127
+500 phase hit
+600 off 39
+2000 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "closed hat level, velocity 127"
+milestone = "voices"
+measure = "peak_dbfs"
+phase = "hit"
+min = -20.0
+max = -6.0
+script = """
+0 phase lead
+500 on 42 127
+500 phase hit
+600 off 42
+1500 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "choke: an open hat struck 200 ms before a closed hat is quiet with it"
+milestone = "voices"
+measure = "quiet_after_ms"
+phase = "choke"
+max = 300.0
+script = """
+0 phase lead
+1000 on 46 127
+1200 on 42 127
+1200 phase choke
+3500 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "an open hat alone rings much longer than the choke allows (so the choke is real)"
+milestone = "voices"
+measure = "quiet_after_ms"
+phase = "open"
+min = 400.0
+script = """
+0 phase lead
+1000 on 46 127
+1000 phase open
+4000 end
+"""
+
+# ---- milestone kit ----
+[[accept]]
+kind = "measure"
+what = "low tom level, velocity 127"
+milestone = "kit"
+measure = "peak_dbfs"
+phase = "hit"
+min = -14.0
+max = -3.0
+script = """
+0 phase lead
+500 on 41 127
+500 phase hit
+2500 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "rim level, velocity 127"
+milestone = "kit"
+measure = "peak_dbfs"
+phase = "hit"
+min = -18.0
+max = -3.0
+script = """
+0 phase lead
+500 on 37 127
+500 phase hit
+1500 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "cowbell level, velocity 127"
+milestone = "kit"
+measure = "peak_dbfs"
+phase = "hit"
+min = -18.0
+max = -3.0
+script = """
+0 phase lead
+500 on 56 127
+500 phase hit
+2000 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "cymbal level, velocity 127"
+milestone = "kit"
+measure = "peak_dbfs"
+phase = "hit"
+min = -20.0
+max = -6.0
+script = """
+0 phase lead
+500 on 49 127
+500 phase hit
+4000 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "velocity scales the level: a snare at velocity 40 (no accent) is at least 2 dB under the lowest an accented one may be"
+milestone = "kit"
+measure = "peak_dbfs"
+phase = "hit"
+max = -16.0
+script = """
+0 phase lead
+500 on 38 40
+500 phase hit
+2000 end
+"""
+
+# ---- milestone steps ----
+[[accept]]
+kind = "measure"
+what = "16ths at the default 120 BPM every 125 ms: rim selected (black key 22), all 16 white keys set, PLAY"
+milestone = "steps"
+measure = "onset_interval_ms"
+phase = "steps"
+want = 125.0
+tol = 1.0
+script = """
+0 phase lead
+100 kd 22
+120 ku 22
+200 kd 0
+210 ku 0
+240 kd 2
+250 ku 2
+280 kd 4
+290 ku 4
+320 kd 6
+330 ku 6
+360 kd 7
+370 ku 7
+400 kd 9
+410 ku 9
+440 kd 11
+450 ku 11
+480 kd 12
+490 ku 12
+520 kd 14
+530 ku 14
+560 kd 16
+570 ku 16
+600 kd 18
+610 ku 18
+640 kd 19
+650 ku 19
+680 kd 21
+690 ku 21
+720 kd 23
+730 ku 23
+760 kd 24
+770 ku 24
+800 kd 26
+810 ku 26
+1000 bd 12
+1010 bu 12
+1500 phase steps
+3500 phase stop
+3500 bd 12
+3510 bu 12
+4000 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "PLAY is lit while the sequencer runs"
+milestone = "steps"
+measure = "led_state"
+led = "PLAY"
+phase = "steps"
+want = 1
+tol = 0
+script = """
+0 phase lead
+100 kd 0
+110 ku 0
+1000 bd 12
+1010 bu 12
+1500 phase steps
+3000 phase stop
+3000 bd 12
+3010 bu 12
+3500 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "a set step glows on its white key while stopped (step 1 = K0, kick selected by default)"
+milestone = "steps"
+measure = "led_state"
+led = "K0"
+phase = "set"
+want = 2
+tol = 0
+script = """
+0 phase lead
+100 kd 0
+110 ku 0
+500 phase set
+1500 end
+"""
+
+# ---- milestone patterns ----
+[[accept]]
+kind = "measure"
+what = "MIDI clock at 120 BPM: 16ths every 125 ms after FA, nothing after FC"
+milestone = "patterns"
+measure = "onset_interval_ms"
+phase = "steps"
+want = 125.0
+tol = 1.0
+script = """
+0 phase lead
+100 kd 22
+120 ku 22
+200 kd 0
+210 ku 0
+240 kd 2
+250 ku 2
+280 kd 4
+290 ku 4
+320 kd 6
+330 ku 6
+360 kd 7
+370 ku 7
+400 kd 9
+410 ku 9
+440 kd 11
+450 ku 11
+480 kd 12
+490 ku 12
+520 kd 14
+530 ku 14
+560 kd 16
+570 ku 16
+600 kd 18
+610 ku 18
+640 kd 19
+650 ku 19
+680 kd 21
+690 ku 21
+720 kd 23
+730 ku 23
+760 kd 24
+770 ku 24
+800 kd 26
+810 ku 26
+900 clk 120
+1000 rt 250
+1500 phase steps
+3500 phase stop
+3500 rt 252
+4000 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "shuffle at maximum (CC 25 = 127) makes the 16ths uneven (75 %: 187.5 / 62.5 ms)"
+milestone = "patterns"
+measure = "onset_jitter_ms"
+phase = "steps"
+min = 20.0
+script = """
+0 phase lead
+100 kd 22
+120 ku 22
+200 kd 0
+210 ku 0
+240 kd 2
+250 ku 2
+280 kd 4
+290 ku 4
+320 kd 6
+330 ku 6
+360 kd 7
+370 ku 7
+400 kd 9
+410 ku 9
+440 kd 11
+450 ku 11
+480 kd 12
+490 ku 12
+520 kd 14
+530 ku 14
+560 kd 16
+570 ku 16
+600 kd 18
+610 ku 18
+640 kd 19
+650 ku 19
+680 kd 21
+690 ku 21
+720 kd 23
+730 ku 23
+760 kd 24
+770 ku 24
+800 kd 26
+810 ku 26
+850 cc 25 127
+900 clk 120
+1000 rt 250
+1500 phase steps
+3500 phase stop
+3500 rt 252
+4000 end
+"""
+
+[[targets]]
+what = "CPU, all 11 voices struck at once and ringing"
+milestone = "kit"
+value = "worst block about 20 % in fm1-emu"
+tolerance = "<= 25 % (the gate)"
+source = "the request"
+
+[[targets]]
+what = "808 kick fundamental, default tune"
+milestone = "voices"
+value = "50-60 Hz after the first 20 ms; decay up to about 1.5 s at full DECAY"
+tolerance = "+-5 Hz"
+source = "Werner/Abel/Smith DAFx-14"
+
+[[targets]]
+what = "808 snare resonators"
+milestone = "voices"
+value = "about 238 and 476 Hz at default tune"
+tolerance = "+-10 %"
+source = "Reid, Synth Secrets (SOS 2002)"
+
+[[targets]]
+what = "clap strikes"
+milestone = "voices"
+value = "4 strikes about 10 ms apart, then a tail of 100-200 ms (seen in sim.wav)"
+tolerance = "+-3 ms per gap"
+source = "the request; Reid, Synth Secrets"
+
+[[targets]]
+what = "metal voices"
+milestone = "kit"
+value = "six squares near 205, 304, 370, 523, 540, 800 Hz (cowbell: 540 and 800 Hz)"
+tolerance = "+-5 %"
+source = "Werner et al. ICMC 2014; Reid, Synth Secrets"
+
+[[targets]]
+what = "accent"
+milestone = "kit"
+value = "an accented hit is 4-6 dB over the same hit at velocity 99, and brighter"
+tolerance = "+-1 dB"
+source = "TR-808/909 owner's manuals (accent), design default"
+
+[[targets]]
+what = "flam"
+milestone = "patterns"
+value = "a flammed step gives two onsets CC 26 apart (10-40 ms), the first softer"
+tolerance = "+-2 ms"
+source = "TR-909 owner's manual (behaviour)"
+
+[[targets]]
+what = "chaining"
+milestone = "patterns"
+value = "a chain of patterns 1,2,1,3 plays in that order and loops, and the playhead LED follows it (LED log)"
+tolerance = "exact"
+source = "the request"
+
+# ---- milestone kit: the kits ----
+[[accept]]
+kind = "measure"
+what = "909 kit (program change 1): the kick at velocity 127"
+milestone = "kit"
+measure = "peak_dbfs"
+phase = "hit"
+min = -12.0
+max = -3.0
+script = """
+0 phase lead
+100 pc 1
+500 on 36 127
+500 phase hit
+600 off 36
+2500 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "TIGHT kit (program change 3): the kick is quiet within 600 ms"
+milestone = "kit"
+measure = "quiet_after_ms"
+phase = "hit"
+max = 600.0
+script = """
+0 phase lead
+100 pc 3
+500 on 36 127
+500 phase hit
+600 off 36
+2500 end
+"""
+
+[[targets]]
+what = "the kits"
+milestone = "kit"
+value = "808, 909, HYBRID and TIGHT each sound like their name says; TIGHT sits under a bass and a lead without masking them"
+tolerance = "by ear"
+source = "the maintainer's request (v2)"
+
+# ---- milestone perform ----
+[[accept]]
+kind = "measure"
+what = "a ratchet of 4 on step 9 of the rim: four hits in its 16th"
+milestone = "perform"
+measure = "onset_count"
+phase = "bar"
+min = 4
+max = 4
+script = """
+0 phase lead
+100 kd 22
+120 ku 22
+200 bd 3
+250 kd 14
+260 ku 14
+300 kd 14
+310 ku 14
+350 kd 14
+360 ku 14
+400 bu 3
+1000 bd 12
+1010 bu 12
+1500 phase bar
+2900 phase after
+2900 bd 12
+2910 bu 12
+3500 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "the ratchet's four hits are even: 31.25 ms apart at 120 BPM"
+milestone = "perform"
+measure = "onset_interval_ms"
+phase = "bar"
+want = 31.25
+tol = 2.0
+script = """
+0 phase lead
+100 kd 22
+120 ku 22
+200 bd 3
+250 kd 14
+260 ku 14
+300 kd 14
+310 ku 14
+350 kd 14
+360 ku 14
+400 bu 3
+1000 bd 12
+1010 bu 12
+1500 phase bar
+2900 phase after
+2900 bd 12
+2910 bu 12
+3500 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "Euclid: CC 28 = 5 gives the rim five hits in a bar"
+milestone = "perform"
+measure = "onset_count"
+phase = "bar"
+min = 5
+max = 5
+script = """
+0 phase lead
+100 cc 16 1
+150 cc 28 5
+1000 bd 12
+1010 bu 12
+1060 phase bar
+3060 phase after
+3060 bd 12
+3070 bu 12
+3500 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "probability: CC 30 = 64 on 16 set rim steps plays between 8 and 24 of 32"
+milestone = "perform"
+measure = "onset_count"
+phase = "bars"
+min = 8
+max = 24
+script = """
+0 phase lead
+100 cc 16 1
+150 cc 28 16
+200 cc 30 64
+1000 bd 12
+1010 bu 12
+1060 phase bars
+5060 phase after
+5060 bd 12
+5070 bu 12
+5500 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "mute: CC 29 = 127 silences the rim's 16 steps"
+milestone = "perform"
+measure = "peak_dbfs"
+phase = "bar"
+max = -60.0
+script = """
+0 phase lead
+100 cc 16 1
+150 cc 28 16
+200 cc 29 127
+1000 bd 12
+1010 bu 12
+1060 phase bar
+3060 phase after
+3060 bd 12
+3070 bu 12
+3500 end
+"""
+
+[[accept]]
+kind = "measure"
+what = "mute on the panel: ARP mutes the selected rim, and its black key goes off"
+milestone = "perform"
+measure = "led_state"
+led = "K22"
+phase = "muted"
+want = 0
+tol = 0
+script = """
+0 phase lead
+100 kd 22
+120 ku 22
+300 bd 10
+310 bu 10
+800 phase muted
+1500 end
+"""
+
+[[targets]]
+what = "saved and recalled"
+milestone = "perform"
+value = "after SAVE, a power cycle on the FM-1 brings back the patterns, the chain and the kit's edits"
+tolerance = "exact"
+source = "the maintainer's request (v2); robodrums' USER slots"
+
+[[pieces]]
+what = "sim/kit.txt: every GM note once at velocity 127 and then 60, 600 ms apart, first with the 808 setting and then with 909"
+shows = "each voice sounds like its 808 or 909 counterpart, levels are even, and no voice sticks"
+
+[[pieces]]
+what = "sim/beat.txt: a four-on-the-floor kick, snare on 2 and 4, closed 16th hats with an open hat on the off-beats, clap, accents, at 120 BPM on the panel sequencer"
+shows = "the choke, the accent, steady timing, and the step LEDs following the playhead"
+
+[[pieces]]
+what = "sim/perform.txt: one pattern at 120 BPM: a Euclidean 5 rim, 3-and-4 ratchets on the hats, a 50 % open hat, the snare muted and back, then the four kits in turn"
+shows = "ratchets even, Euclid spread, probability varying bar to bar but the same on every run, mute silent, the kits distinct"
+
+[[pieces]]
+what = "sim/chain.txt: 3 patterns chained, under MIDI clock at 100 then 140 BPM, shuffle 0 / 50 / 100 %, one flammed snare"
+shows = "the chain follows the clock, shuffle swings, the flam is audible"
+
+[budget]
+usd = 60
+builder_run = 12
+planner_run = 2
+fixer_run = 5
+reviewer_run = 3
