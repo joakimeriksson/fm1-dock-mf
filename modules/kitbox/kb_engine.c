@@ -16,8 +16,9 @@ static const uint8_t SLOT[KB_INSTR] = {KB_S_KICK, KB_S_RIM, KB_S_SNARE, KB_S_CLA
                                        KB_S_HAT, KB_S_HAT, KB_S_CYM, KB_S_COW};
 /* where each slot sits (left 0 .. right 100) */
 static const uint8_t PAN[KB_SLOTS] = {50, 42, 50, 44, 38, 50, 62, 60, 66, 56};
-/* each slot's gain for its 808 and its 909 way, Q16: the levels set by measurement (build/progress.md), so that
- * an accented hit at velocity 127 sits near the middle of the spec's window */
+/* each slot's gain for its 808 and its 909 way, Q16: the levels set by measurement (the [[accept]] levels of
+ * check_module.py, and sim/kit.txt's phase peaks), so that an accented hit at velocity 127 sits inside the
+ * spec's window */
 static const int32_t VG[KB_SLOTS][2] = {
     {23350, 21140},                             /* kick */
     {13400, 10000},                             /* rim */
@@ -28,10 +29,10 @@ static const int32_t VG[KB_SLOTS][2] = {
     {90000, 70000},                             /* cymbal */
     {52000, 52000},                             /* cowbell */
 };
-/* the accent's gain, Q16: +3.5 dB (10^(3.5/20) = 1.496), so that with the harder hit below an accent at 100 is
- * about 4 dB over velocity 99 and one at 127 about 6 (the spec's target, measured: build/progress.md). One
- * constant: milestone 4 makes it the kit's level */
-#define ACC 98057
+/* the accent's gain, Q16: +4.0 dB (10^(4/20) = 1.585), so that an accent at 100 is about 4 dB over velocity 99
+ * and one at 127 (2.2 dB more, the velocity) about 6: the spec's 4-6 dB +-1 (measured by phase peaks with
+ * sim/accent.txt, and for the hats sim/hats99.txt, hats100.txt and hats127.txt). One constant: milestone 4 makes it the kit's level */
+#define ACC 103872
 /* the six squares of the 808's metal voices, Hz Q16: 205.3, 304.4, 369.6, 522.7, 540, 800 Hz
  * (Werner et al., ICMC 2014; Reid, Synth Secrets 2002); the cowbell plays the last two */
 static const int32_t METAL_HZ[6] = {13454541, 19949158, 24222106, 34255667, 35389440, 52428800};
@@ -185,7 +186,7 @@ static void strike(kb_t *d, uint32_t ins, uint32_t vel)
             v->k_namp = kdec(expo(120, 500, p->decay));
             v->ff = svf_f(3500);
         }
-        if (acc) v->namp = v->namp / 4 * 5;     /* the accent: SNAPPY x 1.25 */
+        if (acc) v->namp = v->namp / 20 * 23;   /* the accent: SNAPPY x 1.15 */
         v->fd = Q16 * 6 / 5;
         v->ph = v->ph2 = 0;
         v->f.lp = v->f.bp = 0;
@@ -217,7 +218,9 @@ static void strike(kb_t *d, uint32_t ins, uint32_t vel)
          * even at full DECAY.
          * Cymbal: lower and longer, the band at 3.5-6 kHz (TUNE; 909 2 kHz higher, less damped), the high-pass
          * at 2.5 kHz, 0.8-3.5 s to -60 dB (DECAY). TONE is the damping of either: more TONE, a narrower band.
-         * Accent: the band 500 Hz higher and 15 % less damped */
+         * Accent: the band 500 Hz higher (no longer also narrower). One hit's peak varies about 2 dB with the
+         * squares' phase at the strike (sim/accent_hats.txt); sim/hats99.txt, hats100.txt and hats127.txt
+         * strike at the same phases, so their peaks, hit by hit, measure the accent */
         if (ins == KB_CYM) {
             hz = expo(3500, 6000, p->tune) + (m ? 2000 : 0);
             v->k_lp = lp_k(2500);
@@ -231,7 +234,6 @@ static void strike(kb_t *d, uint32_t ins, uint32_t vel)
         v->ff = svf_f(hz);
         v->fd = (130 - (int32_t)p->tone * 6 / 10) * (Q16 / 100);
         if (m) v->fd = v->fd * 7 / 10;
-        if (acc) v->fd = v->fd * 17 / 20;
         v->amp = Q30;
         break;
     case KB_LT:

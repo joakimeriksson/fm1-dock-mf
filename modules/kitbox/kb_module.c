@@ -86,7 +86,11 @@ static void ui(uint32_t ev, int32_t arg)
 {
     uint32_t id = HB_EV_ID(ev), i;
     if (HB_EV_KIND(ev) == HB_EV_ENC) {
-        if (id == HB_ENC_PRESETS) load_kit(kk_clamp((int32_t)kb.kit_no + arg, 0, (int32_t)KB_N_KITS - 1));
+        if (id == HB_ENC_PRESETS) {
+            /* only a move to another kit loads one: at an end stop the playing kit and its edits stay */
+            int32_t k = kk_clamp((int32_t)kb.kit_no + arg, 0, (int32_t)KB_N_KITS - 1);
+            if (k != (int32_t)kb.kit_no) load_kit((uint32_t)k);
+        }
         return;
     }
     if (HB_EV_KIND(ev) != HB_EV_KEY_DOWN) return;   /* the white keys and the buttons: milestone 3 */
