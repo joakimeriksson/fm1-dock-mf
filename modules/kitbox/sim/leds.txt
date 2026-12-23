@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 0 phase lead
 500 kd 1
 520 ku 1
