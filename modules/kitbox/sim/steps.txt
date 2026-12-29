@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# KITBOX's accent and tempo on the sequencer: the rim on steps 1, 5, 9 and 13 at 120 BPM, plain (phase plain), then
+# the same four accented (phase accent: read both phases' level, the difference is a step's accent); then its 16 steps
+# at the slowest tempo (40 BPM: 375 ms a step, phase slow) and the fastest (250 BPM: 60 ms, phase fast), each clamped
+0 phase lead
+100 kd 22
+120 ku 22
+200 kd 0
+220 kd 7
+240 kd 14
+260 kd 21
+1000 bd 12
+1500 phase plain
+3500 phase edit1
+3500 bd 12
+3600 bd 4
+3620 kd 0
+3640 kd 7
+3660 kd 14
+3680 kd 21
+3700 bd 4
+4000 bd 12
+4500 phase accent
+6500 phase edit2
+6500 bd 12
+# the other twelve steps, plain, and the accents off again
+6600 bd 4
+6620 kd 0
+6640 kd 7
+6660 kd 14
+6680 kd 21
+6700 bd 4
+6720 kd 2
+6740 kd 4
+6760 kd 6
+6780 kd 9
+6800 kd 11
+6820 kd 12
+6840 kd 16
+6860 kd 18
+6880 kd 19
+6900 kd 23
+6920 kd 24
+6940 kd 26
+7000 enc 0 -300
+7100 bd 12
+7300 phase slow
+10500 phase change
+10500 enc 0 300
+11000 phase fast
+12500 phase stop
+12500 bd 12
+13500 end

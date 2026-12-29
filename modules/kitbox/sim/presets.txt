@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# KITBOX's PRESETS encoder (6) at its end stops keeps the playing kit's edits. The kick's LEVEL is set to 0 (CC 23)
+# in the 808 kit, PRESETS turned one click left (already the first kit): the kick stays silent (phase stop808,
+# peak 0). One click right loads the 909 kit, whose kick sounds (phase kit909). Then the same at the other end:
+# TIGHT (program change 3), the kick's LEVEL 0, one click right: silent (phase stoptight)
+0 phase lead
+100 pc 0
+150 cc 16 0
+200 cc 23 0
+300 enc 6 -1
+500 phase stop808
+500 on 36 127
+1500 enc 6 1
+1600 phase kit909
+1600 on 36 127
+3000 pc 3
+3050 cc 16 0
+3100 cc 23 0
+3200 enc 6 1
+3400 phase stoptight
+3400 on 36 127
+4400 end

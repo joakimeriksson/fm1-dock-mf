@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# KITBOX's eleven voices at the ends of their knobs, LEVEL at 100: each from its black key, TUNE, DECAY and TONE all
+# at 0, all at 100, then FX (its other way) at 100 and at 0. Read sim.json: no clip, no wild or guard samples, and
+# no line from UBSan
+0 phase kick
+100 kd 1
+300 enc 2 -100
+300 enc 3 -100
+300 enc 4 -100
+300 enc 5 100
+310 kd 1
+700 enc 2 100
+700 enc 3 100
+700 enc 4 100
+710 kd 1
+1100 bd 2
+1110 kd 1
+1500 enc 2 -100
+1500 enc 3 -100
+1500 enc 4 -100
+1510 kd 1
+2000 phase snare
+2100 kd 3
+2300 enc 2 -100
+2300 enc 3 -100
+2300 enc 4 -100
+2300 enc 5 100
+2310 kd 3
+2700 enc 2 100
+2700 enc 3 100
+2700 enc 4 100
+2710 kd 3
+3100 bd 2
+3110 kd 3
+3500 enc 2 -100
+3500 enc 3 -100
+3500 enc 4 -100
+3510 kd 3
+4000 phase clap
+4100 kd 5
+4300 enc 2 -100
+4300 enc 3 -100
+4300 enc 4 -100
+4300 enc 5 100
+4310 kd 5
+4700 enc 2 100
+4700 enc 3 100
+4700 enc 4 100
+4710 kd 5
+5100 bd 2
+5110 kd 5
+5500 enc 2 -100
+5500 enc 3 -100
+5500 enc 4 -100
+5510 kd 5
+6000 phase closedhat
+6100 kd 8
+6300 enc 2 -100
+6300 enc 3 -100
+6300 enc 4 -100
+6300 enc 5 100
+6310 kd 8
+6700 enc 2 100
+6700 enc 3 100
+6700 enc 4 100
+6710 kd 8
+7100 bd 2
+7110 kd 8
+7500 enc 2 -100
+7500 enc 3 -100
+7500 enc 4 -100
+7510 kd 8
+8000 phase openhat
+8100 kd 10
+8300 enc 2 -100
+8300 enc 3 -100
+8300 enc 4 -100
+8300 enc 5 100
+8310 kd 10
+8700 enc 2 100
+8700 enc 3 100
+8700 enc 4 100
+8710 kd 10
+9100 bd 2
+9110 kd 10
+9500 enc 2 -100
+9500 enc 3 -100
+9500 enc 4 -100
+9510 kd 10
+10000 phase cymbal
+10100 kd 13
+10300 enc 2 -100
+10300 enc 3 -100
+10300 enc 4 -100
+10300 enc 5 100
+10310 kd 13
+10700 enc 2 100
+10700 enc 3 100
+10700 enc 4 100
+10710 kd 13
+11100 bd 2
+11110 kd 13
+11500 enc 2 -100
+11500 enc 3 -100
+11500 enc 4 -100
+11510 kd 13
+13000 phase lowtom
+13100 kd 15
+13300 enc 2 -100
+13300 enc 3 -100
+13300 enc 4 -100
+13300 enc 5 100
+13310 kd 15
+13700 enc 2 100
+13700 enc 3 100
+13700 enc 4 100
+13710 kd 15
+14100 bd 2
+14110 kd 15
+14500 enc 2 -100
+14500 enc 3 -100
+14500 enc 4 -100
+14510 kd 15
+15000 phase midtom
+15100 kd 17
+15300 enc 2 -100
+15300 enc 3 -100
+15300 enc 4 -100
+15300 enc 5 100
+15310 kd 17
+15700 enc 2 100
+15700 enc 3 100
+15700 enc 4 100
+15710 kd 17
+16100 bd 2
+16110 kd 17
+16500 enc 2 -100
+16500 enc 3 -100
+16500 enc 4 -100
+16510 kd 17
+17000 phase hightom
+17100 kd 20
+17300 enc 2 -100
+17300 enc 3 -100
+17300 enc 4 -100
+17300 enc 5 100
+17310 kd 20
+17700 enc 2 100
+17700 enc 3 100
+17700 enc 4 100
+17710 kd 20
+18100 bd 2
+18110 kd 20
+18500 enc 2 -100
+18500 enc 3 -100
+18500 enc 4 -100
+18510 kd 20
+19000 phase rim
+19100 kd 22
+19300 enc 2 -100
+19300 enc 3 -100
+19300 enc 4 -100
+19300 enc 5 100
+19310 kd 22
+19700 enc 2 100
+19700 enc 3 100
+19700 enc 4 100
+19710 kd 22
+20100 bd 2
+20110 kd 22
+20500 enc 2 -100
+20500 enc 3 -100
+20500 enc 4 -100
+20510 kd 22
+21000 phase cowbell
+21100 kd 25
+21300 enc 2 -100
+21300 enc 3 -100
+21300 enc 4 -100
+21300 enc 5 100
+21310 kd 25
+21700 enc 2 100
+21700 enc 3 100
+21700 enc 4 100
+21710 kd 25
+23000 phase tail
+24000 end

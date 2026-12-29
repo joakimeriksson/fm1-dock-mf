@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# sim/hats99.txt at velocity 100 (an accent): read its phase peaks against hats99.txt's, hit by hit
+0 phase lead
+100 pc 0
+500 phase a1
+500 on 42 100
+800 phase a2
+800 on 42 100
+1100 phase a3
+1100 on 42 100
+1400 phase a4
+1400 on 42 100
+1700 phase a5
+1700 on 42 100
+2000 phase a6
+2000 on 42 100
+2300 phase a7
+2300 on 42 100
+2600 phase a8
+2600 on 42 100
+2900 phase a9
+2900 on 42 100
+3200 phase a10
+3200 on 42 100
+3500 pc 1
+3600 phase b1
+3600 on 42 100
+3900 phase b2
+3900 on 42 100
+4200 phase b3
+4200 on 42 100
+4500 phase b4
+4500 on 42 100
+4800 phase b5
+4800 on 42 100
+5100 phase b6
+5100 on 42 100
+5400 phase b7
+5400 on 42 100
+5700 phase b8
+5700 on 42 100
+6000 phase b9
+6000 on 42 100
+6300 phase b10
+6300 on 42 100
+6600 end

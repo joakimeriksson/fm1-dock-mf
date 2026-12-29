@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# KITBOX's milestone-2 voices (rim, the three toms, cymbal, cowbell) with CC 20-22 (tune, decay, tone) all at 0
+# and then all at 127, CC 23 (level) at 127 throughout (at 0 a voice is silent, as it should be), each on its 808 (CC 24 = 0) and its 909 way (CC 24 = 127), struck at velocity 127, then
+# a quiet tail. Phases: VOICE_MODE_lo / _hi. Read sim.json: no clip, no wild or guard samples, a tail at 0
+0 phase lead
+# the rim (CC 16 = 1, note 37)
+100 cc 16 1
+100 cc 24 0
+100 cc 20 0
+100 cc 21 0
+100 cc 22 0
+100 cc 23 127
+500 phase rim8_lo
+500 on 37 127
+1400 cc 20 127
+1400 cc 21 127
+1400 cc 22 127
+1400 cc 23 127
+1500 phase rim8_hi
+1500 on 37 127
+2400 cc 24 127
+2400 cc 20 0
+2400 cc 21 0
+2400 cc 22 0
+2400 cc 23 127
+2500 phase rim9_lo
+2500 on 37 127
+3400 cc 20 127
+3400 cc 21 127
+3400 cc 22 127
+3400 cc 23 127
+3500 phase rim9_hi
+3500 on 37 127
+# the low tom (CC 16 = 4, note 41)
+4400 cc 16 4
+4400 cc 24 0
+4400 cc 20 0
+4400 cc 21 0
+4400 cc 22 0
+4400 cc 23 127
+4500 phase lt8_lo
+4500 on 41 127
+5400 cc 20 127
+5400 cc 21 127
+5400 cc 22 127
+5400 cc 23 127
+5500 phase lt8_hi
+5500 on 41 127
+6900 cc 24 127
+6900 cc 20 0
+6900 cc 21 0
+6900 cc 22 0
+6900 cc 23 127
+7000 phase lt9_lo
+7000 on 41 127
+7900 cc 20 127
+7900 cc 21 127
+7900 cc 22 127
+7900 cc 23 127
+8000 phase lt9_hi
+8000 on 41 127
+# the mid tom (CC 16 = 5, note 45): its extremes, 808 then 909
+9400 cc 16 5
+9400 cc 24 0
+9400 cc 20 0
+9400 cc 21 0
+9400 cc 22 0
+9400 cc 23 127
+9500 phase mt8_lo
+9500 on 45 127
+10400 cc 20 127
+10400 cc 21 127
+10400 cc 22 127
+10400 cc 23 127
+10500 phase mt8_hi
+10500 on 45 127
+11900 cc 24 127
+12000 phase mt9_hi
+12000 on 45 127
+# the high tom (CC 16 = 6, note 48)
+13400 cc 16 6
+13400 cc 24 127
+13400 cc 20 127
+13400 cc 21 127
+13400 cc 22 127
+13400 cc 23 127
+13500 phase ht9_hi
+13500 on 48 127
+14900 cc 24 0
+15000 phase ht8_hi
+15000 on 48 127
+# the cymbal (CC 16 = 9, note 49): at full DECAY it rings 3.5 s
+16400 cc 16 9
+16400 cc 24 0
+16400 cc 20 0
+16400 cc 21 0
+16400 cc 22 0
+16400 cc 23 127
+16500 phase cym8_lo
+16500 on 49 127
+17900 cc 20 127
+17900 cc 21 127
+17900 cc 22 127
+17900 cc 23 127
+18000 phase cym8_hi
+18000 on 49 127
+21900 cc 24 127
+22000 phase cym9_hi
+22000 on 49 127
+25900 cc 20 0
+25900 cc 21 0
+25900 cc 22 0
+25900 cc 23 127
+26000 phase cym9_lo
+26000 on 49 127
+# the cowbell (CC 16 = 10, note 56): the same either way
+27400 cc 16 10
+27400 cc 20 0
+27400 cc 21 0
+27400 cc 22 0
+27400 cc 23 127
+27500 phase cow_lo
+27500 on 56 127
+28400 cc 20 127
+28400 cc 21 127
+28400 cc 22 127
+28400 cc 23 127
+28500 phase cow_hi
+28500 on 56 127
+30000 phase tail
+31000 end
