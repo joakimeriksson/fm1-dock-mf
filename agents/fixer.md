@@ -44,8 +44,16 @@ at most three questions, each with what each answer would mean. `changes_spec: t
 approved spec (an operator then approves it again). Your work so far is kept for your next run. Never ask about what
 you can decide within the spec, and never to expand the scope.
 
+A `[[targets]]` figure the check does not give, measure on a render with the factory's `measure.py` (its full
+path is in your input), and name the command; your own scripts do not run here.
+
 ## What you give back
 
 Only a comment for the pull request, in Markdown: what failed (or, for a review, each finding by its id: fixed,
 or left and why), the cause, what you changed, and the check's result now (measured). If you stopped, what a person
 has to decide.
+
+**If the description is wrong** (a finding says a claim there is stale, or your change makes one so), end your
+comment with a line `## The pull request's account` and, under it, the whole account as it should now read (the
+builder's format: what it is, *Measured* with each command, *Estimated*, where it departs from the plan). The
+dispatcher puts it into the description in place of the old one; its own table stays.

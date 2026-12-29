@@ -36,6 +36,10 @@ which milestone this was and what it left for the next.
 3. Run the check after each meaningful change, exactly as your input gives it (the factory's own copy, by its full
    path; `--out build/check`). Read `build/check/<dir>/report.json` and fix what fails. The harness alone
    (`hbsim.py modules/<dir> SCRIPT --out build/hbsim`) with a script of your own (keep it in `build/`) tests one behaviour in seconds.
+   Measure each `[[targets]]` line the check does not on that render with the factory's `measure.py` (its full path
+   is in your input: `level`, `f0`, `peaks`, `onsets`, `decay`, over `--phase NAME` or `--at MS0 MS1`), and put the
+   figure and the command under *Measured*. Only what it cannot measure (a CPU figure under a key script of your
+   own, say) goes under *Estimated*, with why. Your own scripts may not run here: do not write measuring code.
 4. Do not commit: there is no git here. The dispatcher commits `modules/<dir>/` when you finish, and checks it
    again itself. Only regular UTF-8 text files with plain names count; no symlinks, no binaries, nothing over
    512 KiB.

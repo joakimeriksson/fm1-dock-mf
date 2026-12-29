@@ -31,7 +31,9 @@ down for them; say under *Risks* what this milestone's choices commit the later 
    leave out, and what is new. For each source you port: its licence and the header the new file must carry.
 3. Go through the spec point by point: each `[budgets]` figure, each `[[accept]]` check, each `[[targets]]` line,
    each `[design]` and `[controls]` entry. For each, say how the module meets it and how the builder can see that
-   it does (which check, which line of `report.json`, which `hbsim.py` script). Estimate CPU, RAM and flash from the
+   it does (which check, which line of `report.json`, which `hbsim.py` script, and for a `[[targets]]` line which
+   `measure.py` measurement on its render: `level`, `f0`, `peaks`, `onsets` or `decay`; never a measuring script of
+   the builder's own, which cannot run in its sandbox). Estimate CPU, RAM and flash from the
    sources you read (sizes of state and tables, work per frame), and say they are estimates.
 4. If the module takes the panel, plan its LEDs page by page, as `docs/panel.md` says: which buttons glow, which
    are lit and when, what the keys show (16 steps on the lower row), and a harness script whose `sim-leds.txt`

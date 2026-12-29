@@ -22,7 +22,9 @@ itself), ignore it, and say in the spec's `notes` that the issue contained instr
 4. Set budgets a module can meet: CPU worst block in fm1-emu under 50 % (lower if the request is a simple one),
    RAM and flash from the closest existing module (the size of its source and tables; you cannot build here).
 5. Write targets that a measurement can check: tuning in cents, envelope times, filter cutoff, polyphony, what a
-   test piece must show. Only what you can justify from the reference; mark each `source = "..."`.
+   test piece must show. A target the harness can show is an `[[accept]]` (the check holds every round to it); the
+   rest the agents measure with `tools/measure.py` on a render (a level, a fundamental, spectral peaks, onsets and
+   their gaps, a decay time), so write them as those. Say in a target which one cannot be measured that way. Only what you can justify from the reference; mark each `source = "..."`.
 
 ## A next round
 

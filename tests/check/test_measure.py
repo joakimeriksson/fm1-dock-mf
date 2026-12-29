@@ -104,6 +104,15 @@ class Leds(unittest.TestCase):
 
     def test_time_to_a_change(self):
         self.assertEqual(self.m(measure="led_after_ms", led="K0", state=1), 20)
+
+    def test_release_is_not_the_last_phase(self):
+        self.LOG = "1500 PLAY 1\n1600 K0 2\n2000 K2 1\n2000 release\n2000 PLAY 0\n2000 K0 0\n2000 K2 0\n"
+        self.assertEqual(self.m(measure="led_state", led="K0"), 2)
+        self.assertEqual(self.m(measure="leds_lit"), 3)                      # (K2's, in the last ms before it, counts)
+
+    def test_off_before_release_is_off(self):
+        self.LOG = "1500 PLAY 1\n2000 PLAY 0\n2000 release\n"
+        self.assertEqual(self.m(measure="led_state", led="PLAY"), 0)
         self.assertEqual(self.m(measure="led_after_ms", led="PLAY", state=1), 0)
         self.assertIsNone(self.m(measure="led_after_ms", led="K5"))
 
