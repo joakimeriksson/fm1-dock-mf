@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* The KITBOX engine (kb_engine.h).
  *
- * Adapted from fm1-dock's modules/robodrums/rd_engine.c (GPL-3.0-only, fm1-dock): expo(), the strike requests
- * taken at the top of render(), the shared noise, the Chamberlin SVF and the output stage. The voices are new,
+ * Adapted from fm1-dock's modules/robodrums/rd_engine.c (GPL-3.0-only, fm1-dock): expo(), the strike and run
+ * requests taken at the top of render(), the step loop's Q8 counter, the shared noise, the Chamberlin SVF and the
+ * output stage. The voices are new,
  * written from the published analyses named in kb_engine.h; the constants they give are cited beside them, and
  * the rest (ranges set by ear) are marked as estimates. */
 #include "kb_engine.h"
@@ -34,7 +35,7 @@ static const int32_t VG[KB_SLOTS][2] = {
  * sim/accent.txt, and for the hats sim/hats99.txt, hats100.txt and hats127.txt). One constant: milestone 4 makes it the kit's level */
 #define ACC 103872
 /* the six squares of the 808's metal voices, Hz Q16: 205.3, 304.4, 369.6, 522.7, 540, 800 Hz
- * (Werner et al., ICMC 2014; Reid, Synth Secrets 2002); the cowbell plays the last two */
+ * (Werner et al., ICMC 2014; Reid, Synth Secrets 2002); the cowbell has the last two, on oscillators of its own */
 static const int32_t METAL_HZ[6] = {13454541, 19949158, 24222106, 34255667, 35389440, 52428800};
 /* the bits set in 0..63 (no popcount call on the chip) */
 static const uint8_t POP6[64] = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4,
@@ -44,7 +45,9 @@ static const char KIT_NAME[KB_N_KITS][12] = {"808", "909", "HYBRID", "TIGHT"};
 
 void kb_load_kit(kb_t *d, uint32_t n)
 {
-    kb_kit_t *k = &d->kit;
+    /* built here, then copied: render() may come at any moment, and must read the old kit's values or the new
+     * one's, never one on the way between them */
+    kb_kit_t kit, *k = &kit;
     uint32_t i;
     if (n >= KB_N_KITS) return;
     for (i = 0; i < KB_INSTR; i++) {
@@ -65,6 +68,7 @@ void kb_load_kit(kb_t *d, uint32_t n)
     }
     k->volume = 100;
     for (i = 0; i < 12u; i++) k->name[i] = KIT_NAME[n][i];
+    d->kit = kit;
     d->kit_no = (uint8_t)n;
 }
 
@@ -73,6 +77,8 @@ void kb_init(kb_t *d)
     uint32_t i, *w = (uint32_t *)d;
     for (i = 0; i < sizeof *d / 4; i++) w[i] = 0;
     kb_load_kit(d, KB_KIT_HYBRID);              /* the spec's defaults: the kick 808, the snare and hats 909 */
+    kb_tempo(d, 120);
+    d->play_pos = KB_NO_POS;
     d->ch_vol = Q16;
     d->seed = 0x6B1D2F3Au;
     for (i = 0; i < 6u; i++) { d->minc[i] = kk_inc(METAL_HZ[i]); d->mph[i] = i * 0x2A000000u; }
@@ -85,6 +91,35 @@ void kb_hit(kb_t *d, uint32_t instr, uint32_t vel)
     d->trig_req[instr]++;
 }
 void kb_stop_all(kb_t *d) { d->stop_req++; }
+
+void kb_run(kb_t *d, uint32_t on) { d->run_on = (uint8_t)(on != 0); d->run_req++; }
+void kb_tempo(kb_t *d, uint32_t bpm)
+{
+    bpm = bpm < KB_BPM_MIN ? KB_BPM_MIN : bpm > KB_BPM_MAX ? KB_BPM_MAX : bpm;
+    d->bpm = (uint8_t)bpm;
+    d->sps_q8 = 169411765u / bpm;               /* frames a 16th, Q8: 24 MHz / 544 x 60 / 4 x 256 / bpm */
+}
+/* the edits: a step's accent is written before the step is set and after it is cleared, so that render(), coming
+ * between the two stores, never plays a new step without its accent */
+void kb_step_toggle(kb_t *d, uint32_t ins, uint32_t step)
+{
+    uint32_t b = 1u << step;
+    if (ins >= KB_INSTR || step >= KB_STEPS) return;
+    if (d->pat.on[ins] & b) {
+        d->pat.on[ins] = (uint16_t)(d->pat.on[ins] & ~b);
+        d->pat.acc[ins] = (uint16_t)(d->pat.acc[ins] & ~b);
+    } else d->pat.on[ins] = (uint16_t)(d->pat.on[ins] | b);
+}
+void kb_step_accent(kb_t *d, uint32_t ins, uint32_t step)
+{
+    uint32_t b = 1u << step;
+    if (ins >= KB_INSTR || step >= KB_STEPS) return;
+    if (d->pat.acc[ins] & b) d->pat.acc[ins] = (uint16_t)(d->pat.acc[ins] & ~b);   /* (the step stays) */
+    else {
+        d->pat.acc[ins] = (uint16_t)(d->pat.acc[ins] | b);
+        d->pat.on[ins] = (uint16_t)(d->pat.on[ins] | b);
+    }
+}
 
 /* a value 0..100 across lo..hi, exponentially (pitch, time): robodrums' */
 static int32_t expo(uint32_t lo, uint32_t hi, uint32_t v)
@@ -110,6 +145,9 @@ static int32_t svf_f(int32_t hz)
     int32_t f = hz * 76491;
     return f > (int32_t)(Q30 / 10 * 9) ? (int32_t)(Q30 / 10 * 9) : f;
 }
+
+/* a knob 0..100 as a factor half an octave either way, Q16: exactly 1 at 50 */
+static int32_t half_oct(uint32_t v) { return kk_exp2(((int32_t)v - 50) * (Q16 / 100)); }
 
 static void strike(kb_t *d, uint32_t ins, uint32_t vel)
 {
@@ -192,12 +230,14 @@ static void strike(kb_t *d, uint32_t ins, uint32_t vel)
         v->f.lp = v->f.bp = 0;
         break;
     case KB_CLAP:
-        /* band-passed noise (about 1 kHz, TONE 0.7-1.5 kHz; 909 a fifth of it higher) struck 4 times 10 ms
+        /* band-passed noise (about 1 kHz, TONE 0.7-1.5 kHz; 909 a fifth of it higher; TUNE moves the band half
+         * an octave either way, an estimate, as the machines have no such knob) struck 4 times 10 ms
          * apart, each falling in 3-4 ms, the last into a tail of 100-200 ms (DECAY; to -43 dB) (Reid, Synth
          * Secrets 2002, on the 808 / 909 clap). Accent: the band 15 % higher */
         hz = expo(700, 1500, p->tone);
         if (m) hz = hz * 6 / 5;
         if (acc) hz = hz * 23 / 20;
+        hz = KK_MUL(hz, half_oct(p->tune), 16);
         v->ff = svf_f(hz);
         v->fd = Q16 * 7 / 10;
         v->namp = v->nlev = Q30;
@@ -218,7 +258,7 @@ static void strike(kb_t *d, uint32_t ins, uint32_t vel)
          * even at full DECAY.
          * Cymbal: lower and longer, the band at 3.5-6 kHz (TUNE; 909 2 kHz higher, less damped), the high-pass
          * at 2.5 kHz, 0.8-3.5 s to -60 dB (DECAY). TONE is the damping of either: more TONE, a narrower band.
-         * Accent: the band 500 Hz higher (no longer also narrower). One hit's peak varies about 2 dB with the
+         * Accent: the band 500 Hz higher, its damping unchanged. One hit's peak varies about 2 dB with the
          * squares' phase at the strike (sim/accent_hats.txt); sim/hats99.txt, hats100.txt and hats127.txt
          * strike at the same phases, so their peaks, hit by hit, measure the accent */
         if (ins == KB_CYM) {
@@ -240,7 +280,7 @@ static void strike(kb_t *d, uint32_t ins, uint32_t vel)
     case KB_MT:
     case KB_HT: {
         /* the toms: the bridged-T pinged as the kick's, higher (Reid, Synth Secrets 2002, on the 808 toms).
-         * 808: a decaying sine +2 semitones falling with an 8 ms time constant, 150-900 ms to -60 dB.
+         * 808: a decaying sine +2 semitones (TONE: 0-4) falling with an 8 ms time constant, 150-900 ms to -60 dB.
          * 909: +4 semitones falling in 15 ms, 120-700 ms, and noise low-passed at twice the pitch (TONE its
          * level, a 30 ms time constant). Pitches (TUNE) low 70-110, mid 105-165, high 150-240 Hz: estimates
          * in the 808's range. Accent: the drop a semitone more */
@@ -248,7 +288,7 @@ static void strike(kb_t *d, uint32_t ins, uint32_t vel)
         uint32_t t = ins - KB_LT;
         hz = expo(LO[t], HI[t], p->tune);
         v->inc0 = kk_inc(hz * Q16);
-        v->bend = bend_of(v->inc0, ((m ? 4 : 2) + (int32_t)acc) * Q16);
+        v->bend = bend_of(v->inc0, (m ? 4 * Q16 : (int32_t)p->tone * Q16 / 25) + (int32_t)acc * Q16);
         v->k_bend = ktau((m ? 15 : 8) * Q16);
         v->k_amp = m ? kdec(expo(120, 700, p->decay)) : kdec(expo(150, 900, p->decay));
         if (m) {
@@ -287,10 +327,14 @@ static void strike(kb_t *d, uint32_t ins, uint32_t vel)
         v->ph = v->ph2 = 0;
         break;
     case KB_COW:
-        /* the cowbell: the bank's 540 and 800 Hz squares summed, band-passed at 0.8-2.5 kHz (TONE, Q about 2),
+        /* the cowbell: two squares of its own at the bank's 540 and 800 Hz (TUNE: half an octave either way, both
+         * together), started at each strike so every hit is alike, summed, band-passed at 0.8-2.5 kHz (TONE, Q about 2),
          * a two-stage level: a strike from 0.6 with a 10 ms time constant, and a tail from 0.4, 250-900 ms to
          * -60 dB (DECAY) (Reid, Synth Secrets 2002, on the 808 cowbell). The 808 and 909 ways do not differ
          * (the spec's list leaves the cowbell out). Accent: the strike x 1.3 */
+        v->inc0 = kk_inc(KK_MUL(METAL_HZ[4], half_oct(p->tune), 16));
+        v->inc2 = kk_inc(KK_MUL(METAL_HZ[5], half_oct(p->tune), 16));
+        v->ph = v->ph2 = 0;
         v->ff = svf_f(expo(800, 2500, p->tone));
         v->fd = Q16 / 2;
         v->amp = acc ? Q30 / 100 * 78 : Q30 / 10 * 6;
@@ -313,19 +357,12 @@ static inline int32_t run_click(kb_voice_t *v)
     return c;
 }
 
-KB_HOT void kb_render(kb_t *d, int32_t *out, uint32_t n)
+/* n frames of the voices as they stand, added to out. The gains are set here, for each slice of the block: a step
+ * strikes a voice between two slices, and an idle voice's gain is 0 */
+KB_HOT static void run_voices(kb_t *d, int32_t *out, uint32_t n)
 {
     uint32_t i, k;
     int32_t gl[KB_SLOTS], gr[KB_SLOTS], vol = KK_MUL((int32_t)d->kit.volume * 655, d->ch_vol, 16);
-    if (d->stop_req != d->stop_done) {
-        d->stop_done = d->stop_req;
-        for (k = 0; k < KB_SLOTS; k++) {
-            kb_voice_t *v = &d->vo[k];
-            v->active = 0; v->amp = v->amp2 = v->namp = v->click = 0; v->nb = 0;
-        }
-    }
-    for (k = 0; k < KB_INSTR; k++)
-        if (d->trig_req[k] != d->trig_done[k]) { d->trig_done[k] = d->trig_req[k]; strike(d, k, d->trig_vel[k]); }
     for (k = 0; k < KB_SLOTS; k++) {            /* where each sits, its level and its velocity */
         const kb_voice_t *v = &d->vo[k];
         int32_t g, pan = PAN[k];
@@ -336,10 +373,10 @@ KB_HOT void kb_render(kb_t *d, int32_t *out, uint32_t n)
         gr[k] = pan >= 50 ? g : KK_MUL(g, pan * (Q16 / 50), 16);
     }
     for (i = 0; i < n; i++) {
-        int32_t l = 0, r = 0, nz = kk_noise(&d->seed), m808 = 0, m909 = 0, cow = 0;
+        int32_t l = 0, r = 0, nz = kk_noise(&d->seed), m808 = 0, m909 = 0;
         kb_voice_t *v;
-        if (d->vo[KB_S_HAT].active | d->vo[KB_S_CYM].active | d->vo[KB_S_COW].active) {
-            /* the metal bank, only while a metal voice sounds: the six squares once, every sum from them */
+        if (d->vo[KB_S_HAT].active | d->vo[KB_S_CYM].active) {
+            /* the metal bank, only while a hat or the cymbal sounds: the six squares once, every sum from them */
             uint32_t b = 0, j, x;
             int32_t sum;
             for (j = 0; j < 6u; j++) { d->mph[j] += d->minc[j]; b |= (d->mph[j] >> 31) << j; }
@@ -348,7 +385,6 @@ KB_HOT void kb_render(kb_t *d, int32_t *out, uint32_t n)
             x = (b ^ (b >> 1)) & 0x15u;         /* the pairs 0-1, 2-3, 4-5 ring-modulated */
             sum += 2 * (int32_t)POP6[x] - 3;
             m909 = sum * (Q20 / 12) + nz / 5;
-            cow = (2 * (int32_t)POP6[b >> 4] - 2) * (Q20 / 4);
         }
         for (k = 0; k < KB_SLOTS; k++) {
             int32_t s = 0;
@@ -460,7 +496,10 @@ KB_HOT void kb_render(kb_t *d, int32_t *out, uint32_t n)
             }
             case KB_S_COW: {
                 int32_t y;
-                kk_svf_run(&v->f, cow, v->ff, v->fd);
+                v->ph += v->inc0;
+                v->ph2 += v->inc2;
+                y = (2 * (int32_t)((v->ph >> 31) + (v->ph2 >> 31)) - 2) * (Q20 / 4);
+                kk_svf_run(&v->f, y, v->ff, v->fd);
                 y = KK_MUL(v->f.bp, v->fd, 16);
                 s = KK_MUL(y, v->amp + v->amp2, 30);
                 v->amp = KK_MUL(v->amp, v->k_amp, 30);
@@ -478,5 +517,48 @@ KB_HOT void kb_render(kb_t *d, int32_t *out, uint32_t n)
         r = kk_out(KK_MUL(r, vol, 16));
         out[2 * i] += l;
         out[2 * i + 1] += r;
+    }
+}
+
+/* the step now due: every instrument set on it struck, in index order (so of two hats the open one, struck last,
+ * plays); then the next one */
+KB_HOT static void play_step(kb_t *d)
+{
+    uint32_t i, s = d->next & (KB_STEPS - 1u);
+    for (i = 0; i < KB_INSTR; i++)
+        if (d->pat.on[i] >> s & 1u) strike(d, i, d->pat.acc[i] >> s & 1u ? KB_STEP_ACC : KB_STEP_VEL);
+    d->play_pos = (uint8_t)s;
+    d->next = (uint8_t)((s + 1u) & (KB_STEPS - 1u));
+}
+
+KB_HOT void kb_render(kb_t *d, int32_t *out, uint32_t n)
+{
+    uint32_t k;
+    if (d->stop_req != d->stop_done) {
+        d->stop_done = d->stop_req;
+        for (k = 0; k < KB_SLOTS; k++) {
+            kb_voice_t *v = &d->vo[k];
+            v->active = 0; v->amp = v->amp2 = v->namp = v->click = 0; v->nb = 0;
+        }
+    }
+    for (k = 0; k < KB_INSTR; k++)
+        if (d->trig_req[k] != d->trig_done[k]) { d->trig_done[k] = d->trig_req[k]; strike(d, k, d->trig_vel[k]); }
+    if (d->run_req != d->run_done) {
+        d->run_done = d->run_req;
+        if (d->run_on && !d->running) { d->next = 0; d->counter_q8 = 0; d->running = 1; }   /* from step 1 */
+        else if (!d->run_on) { d->running = 0; d->play_pos = KB_NO_POS; }                   /* the voices ring out */
+    }
+    while (n) {                                 /* the block cut at each step, so a strike lands on its frame */
+        uint32_t m = n;
+        if (d->running) {
+            uint32_t due;
+            if (d->counter_q8 <= 0) { play_step(d); d->counter_q8 += (int32_t)d->sps_q8; }
+            due = ((uint32_t)d->counter_q8 + 255u) >> 8;
+            if (due < m) m = due;
+        }
+        run_voices(d, out, m);
+        if (d->running) d->counter_q8 -= (int32_t)(m << 8);
+        out += 2u * m;
+        n -= m;
     }
 }

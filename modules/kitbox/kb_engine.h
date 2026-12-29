@@ -2,8 +2,8 @@
 /* KITBOX: an integer engine of struck drum voices in the manner of the Roland TR-808 and TR-909, every voice
  * synthesized, each switchable between the two machines' ways (kb_vpar_t.mode).
  *
- * The layout (strike requests from the main loop counted through to render(), a kit of per-voice tune / decay /
- * tone / level) is adapted from fm1-dock's modules/robodrums/rd_engine.h (GPL-3.0-only, fm1-dock). The voices are
+ * The layout (strike and run requests from the main loop counted through to render(), a kit of per-voice tune /
+ * decay / tone / level, patterns of one bit a step) is adapted from fm1-dock's modules/robodrums/rd_engine.h (GPL-3.0-only, fm1-dock). The voices are
  * written new from published analyses only: K. J. Werner, J. S. Abel, J. O. Smith, "A Physically-Informed,
  * Circuit-Bendable, Digital Model of the Roland TR-808 Bass Drum Circuit" (DAFx-14); K. J. Werner et al., "The
  * TR-808 Cymbal: a Physically-Informed, Circuit-Bendable, Digital Model" (ICMC 2014); G. Reid, "Synth Secrets"
@@ -44,8 +44,29 @@ typedef struct {
     uint8_t nb, mode, instr, active;
 } kb_voice_t;
 
+/* the sequencer: one pattern of 16 steps, a 16th each */
+#define KB_STEPS 16u
+#define KB_STEP_VEL 99u                         /* a step's velocity, and an accented one's (about +5 dB) */
+#define KB_STEP_ACC 112u
+#define KB_BPM_MIN 40u
+#define KB_BPM_MAX 250u
+#define KB_NO_POS 0xFFu                         /* play_pos while stopped */
+typedef struct { uint16_t on[KB_INSTR], acc[KB_INSTR]; } kb_pat_t;      /* 44 bytes: bit s, step s + 1 */
+
 typedef struct {
     kb_kit_t kit;
+    /* the main loop writes, render() reads */
+    volatile kb_pat_t pat;                      /* only through kb_step_toggle() and kb_step_accent() */
+    volatile uint32_t sps_q8;                   /* frames a step, Q8 */
+    volatile uint32_t run_req;                  /* a start or a stop asked: run_on, from the next block */
+    volatile uint8_t run_on;
+    uint8_t bpm;
+    /* render() writes; the main loop reads the volatile ones for the LEDs */
+    uint8_t next;                               /* the step to play next */
+    volatile uint8_t running;
+    volatile uint8_t play_pos;                  /* the step playing, KB_NO_POS while stopped */
+    uint32_t run_done;
+    int32_t counter_q8;                         /* frames to the next step, Q8: its fraction carries over */
     kb_voice_t vo[KB_SLOTS];
     uint32_t mph[6], minc[6];                   /* the six squares of the metal voices */
     volatile uint32_t trig_req[KB_INSTR];       /* strikes asked by the main loop: the count and the velocity */
@@ -61,7 +82,11 @@ typedef struct {
 void kb_init(kb_t *d);
 void kb_load_kit(kb_t *d, uint32_t n);          /* main loop: kit n (0-3) becomes the playing kit */
 void kb_hit(kb_t *d, uint32_t instr, uint32_t vel);  /* main loop: a strike, at the next block */
-void kb_stop_all(kb_t *d);
+void kb_stop_all(kb_t *d);                      /* the voices, not the sequencer */
+void kb_run(kb_t *d, uint32_t on);              /* main loop: start from step 1, or stop, at the next block */
+void kb_tempo(kb_t *d, uint32_t bpm);           /* main loop: 40-250, from the next step on */
+void kb_step_toggle(kb_t *d, uint32_t ins, uint32_t step);  /* main loop: set a step, or clear it and its accent */
+void kb_step_accent(kb_t *d, uint32_t ins, uint32_t step);  /* main loop: accent a step (setting it), or take it off */
 void kb_render(kb_t *d, int32_t *out, uint32_t n);
 
 #endif

@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# KITBOX's beat, entered on the panel and played by its sequencer at 120 BPM, four bars: the kick on every beat, the
+# snare on 2 and 4 with the clap on 4, closed hats on every 16th, open hats on the off-beats (the next
+# closed hat chokes each; on their own step the open one plays), accents on kick 1 and snare 13. HYBRID kit, then
+# the 909 kit for the last bar. Two screens: stopped, running.
+0 phase enter
+# the kick: steps 1 5 9 13, step 1 accented
+100 kd 1
+120 ku 1
+150 kd 0
+170 kd 7
+190 kd 14
+210 kd 21
+230 bd 4
+250 kd 0
+270 bd 4
+# the snare: 5 13, 13 accented
+600 kd 3
+620 ku 3
+650 kd 7
+670 bd 4
+690 kd 21
+710 bd 4
+# the clap: 13
+1000 kd 5
+1020 ku 5
+1050 kd 21
+# the closed hat: all 16
+1400 kd 8
+1420 ku 8
+1450 kd 0
+1465 kd 2
+1480 kd 4
+1495 kd 6
+1510 kd 7
+1525 kd 9
+1540 kd 11
+1555 kd 12
+1570 kd 14
+1585 kd 16
+1600 kd 18
+1615 kd 19
+1630 kd 21
+1645 kd 23
+1660 kd 24
+1675 kd 26
+# the open hat: 3 7 11 15
+1900 kd 10
+1920 ku 10
+1950 kd 4
+1970 kd 11
+1990 kd 18
+2010 kd 24
+# back to the kick for the lights
+2600 kd 1
+2620 ku 1
+3300 shot
+3500 phase bars
+3500 bd 12
+3520 bu 12
+5000 shot
+9450 phase kit909
+9450 pc 1
+11500 phase stop
+11500 bd 12
+11520 bu 12
+13500 end

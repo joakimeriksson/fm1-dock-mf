@@ -1,28 +1,42 @@
 # SPDX-License-Identifier: GPL-3.0-only
+# KITBOX's panel, for sim-leds.txt: the lights at the start, steps set, accent entry, voices selected (black keys and
+# CC 16), 808/909 by FX, the cowbell (no FX), a run with its playhead, stopped, then a kit change by PRESETS.
 0 phase lead
-500 kd 1
-520 ku 1
-500 phase kick
-1500 kd 10
-1520 ku 10
-1500 phase open
-1700 kd 8
-1720 ku 8
-1700 phase choke
-2500 kd 13
-2520 ku 13
-2500 phase cymbal
-3000 kd 20
-3020 ku 20
-3000 phase hightom
-3500 cc 16 10
-3500 phase cc16
-4000 kd 22
-4020 ku 22
-4000 phase rim
-4500 enc 6 1
-4500 phase presets
-5000 kd 25
-5020 ku 25
-5000 phase cowbell
-6000 end
+500 phase steps
+500 kd 0
+520 ku 0
+700 kd 7
+720 ku 7
+1000 phase accent
+1000 bd 4
+1020 bu 4
+1200 kd 7
+1220 ku 7
+1400 bd 4
+1420 bu 4
+1700 phase snare
+1700 kd 3
+1720 ku 3
+1900 bd 2
+1920 bu 2
+2100 bd 2
+2120 bu 2
+2300 phase cowbell
+2300 kd 25
+2320 ku 25
+2500 bd 2
+2520 bu 2
+2700 phase cc16
+2700 cc 16 7
+3000 phase kick
+3000 kd 1
+3020 ku 1
+3500 phase run
+3500 bd 12
+3520 bu 12
+5700 phase stopped
+5700 bd 12
+5720 bu 12
+6200 phase presets
+6200 enc 6 -1
+7000 end
