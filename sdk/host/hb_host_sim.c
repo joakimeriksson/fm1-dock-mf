@@ -473,6 +473,7 @@ int main(int argc, char **argv)
         else if (!strcmp(cmd, "shot")) { m->draw(0); shot(argv[1], t); }
         else fprintf(stderr, "? %s", line);
     }
+    if (ledf) fprintf(ledf, "%u release\n", (unsigned)now_ms);   /* what follows is release() turning its LEDs off */
     m->release();
     fseek(wav, 0, SEEK_SET);
     wav_header(wav, frames);
