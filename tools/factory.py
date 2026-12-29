@@ -615,6 +615,9 @@ def merge_main(wt, k):
                    "operator merges it by hand, or merges the pull request first")
 
 
+AGENT_FILES = {"claude.md", "claude.local.md", "agents.md", "gemini.md"}   # read by agents as their instructions
+
+
 def inspect(sandbox, before, d, spec_toml=None):
     """the rules for what an agent leaves: [violation, ...]. Outside modules/<d>/ nothing may change (build/ and
     .DS_Store are ignored, never imported); inside, only regular, small, text files with plain names, no credential,
@@ -646,6 +649,8 @@ def inspect(sandbox, before, d, spec_toml=None):
             continue
         if not all(NAME_OK.match(c) for c in rel.split("/")):
             bad.append(f"{path}: a name outside [A-Za-z0-9_.+-] (or hidden)")
+        if rel.split("/")[-1].lower() in AGENT_FILES:
+            bad.append(f"{path}: a file agents load as instructions (the next agent in this directory would obey it)")
         if kind == "link":
             bad.append(f"{path}: a symbolic link")
         elif kind == "special":
@@ -827,6 +832,7 @@ def agent(role, data, sandbox, item, dock, recheck, module=None, read=()):
     trusted = f"{sys.executable} {FACTORY}/tools"
     tools = ["Read", "Grep", "Glob"]
     checks = [f"Bash({trusted}/check_module.py:*)", f"Bash({trusted}/hbsim.py:*)",     # the factory's own copies
+              f"Bash({trusted}/measure.py:*)",                                       # (it reads a render, writes nothing)
               f"Bash(python3 {FACTORY}/tools/check_module.py:*)", f"Bash(python3 {FACTORY}/tools/hbsim.py:*)",
               "Bash(ls:*)", "Bash(tail:*)", "Bash(head:*)", "Bash(wc:*)"]
     if role in ("builder", "fixer"):
@@ -839,6 +845,9 @@ def agent(role, data, sandbox, item, dock, recheck, module=None, read=()):
              f"Your working directory is a copy of fm1-dock-mf (no git). The check is "
              f"`{trusted}/check_module.py modules/<dir> --out build/check` and "
              f"`{trusted}/hbsim.py modules/<dir> [SCRIPT] --out build/hbsim`: run them exactly so. ")
+    where += (f"A [[targets]] line the check does not measure is measured on a render with "
+              f"`{trusted}/measure.py build/hbsim level|f0|peaks|onsets|decay --phase NAME | --at MS0 MS1` "
+              "(its docstring has the options): name that command with the figure. ")
     prompt = (FACTORY / "agents" / f"{role}.md").read_text() + "\n\n# Your input\n\n" + where + \
         f"fm1-dock (the host, to read; read-only) is at {dock}, also $FM1_DOCK.\n\n" + data
     env = {k: os.environ[k] for k in AGENT_ENV if k in os.environ}
@@ -1007,7 +1016,14 @@ def policy():
             raise Denied(f"{f}: {k} must be a positive number")
     if not isinstance(rounds, int) or isinstance(rounds, bool) or not 1 <= rounds <= 10:
         raise Denied(f"{f}: clarify_rounds must be a whole number, 1 to 10")
-    return {"clarify_usd": float(lim["clarify_usd"] or CLARIFY_USD), "clarify_rounds": rounds,"operators": set(ops), "repos": set(repos), "job_usd": float(usd),
+    after_h, stops = d.get("default_after_h"), d.get("listen_stops", True)
+    if after_h is not None and (not isinstance(after_h, (int, float)) or isinstance(after_h, bool) or after_h < 0):
+        raise Denied(f"{f}: default_after_h must be a number of hours, 0 or more")
+    if not isinstance(stops, bool):
+        raise Denied(f"{f}: listen_stops must be true or false")
+    return {"clarify_usd": float(lim["clarify_usd"] or CLARIFY_USD), "clarify_rounds": rounds,
+            "default_after_h": None if after_h is None else float(after_h), "listen_stops": stops,
+            "operators": set(ops), "repos": set(repos), "job_usd": float(usd),
             "max_round_usd": float(lim["max_round_usd"] or usd),
             "max_run_usd": float(lim["max_run_usd"] or max(BUDGET_USD.values())),
             "daily_usd": float(lim["daily_usd"]) if lim["daily_usd"] else None}
@@ -1257,14 +1273,17 @@ def milestone_step(n, ap, g):
         return {"state": "spent", "m": nxt, "job": j, "why": [(
             f"the spec's budget is spent: ${g['round_usd'] - g['budget']:.2f} of ${g['round_usd']:.2f}, and "
             f"milestone {nxt}'s plan and build may cost ${need:.2f}")]}
+    listen = None
     if ms[m - 1].get("listen"):
-        reasons.append(f"milestone {m} ({ms[m - 1]['name']}) is a listen stop" +
-                       (f": {FACTORY_REPO}#{p['number']} at {p['headRefOid'][:7]}" if (p or {}).get("state") == "OPEN"
-                        else ""))
+        at = f": {FACTORY_REPO}#{p['number']} at {p['headRefOid'][:7]}" if (p or {}).get("state") == "OPEN" else ""
+        if policy().get("listen_stops", True):
+            reasons.append(f"milestone {m} ({ms[m - 1]['name']}) is a listen stop" + at)
+        else:
+            listen = f"milestone {m} ({ms[m - 1]['name']}) is ready to listen to{at}"
     reasons += [f"milestone {nxt} ({ms[nxt - 1]['name']}) changes `{what}`, a target of milestone {early}"
                 for what, early in milestones.changes(ap["data"], nxt)]
     if not reasons:
-        return {"state": "build", "m": nxt, "left": left, "at": head if left else None}
+        return {"state": "build", "m": nxt, "left": left, "at": head if left else None, "listen": listen}
     c = hold_comment(n, j.id)
     if c and lifted(n, c):
         return {"state": "build", "m": nxt, "lifted": True, "left": left, "at": head if left else None}
@@ -1531,14 +1550,42 @@ def pause(job, role, qs, a, kind, num, who):
         "until these are answered).", a)
 
 
+def defaulted(job, who, cs):
+    """the open questions' answers with the recommended default for each one still unanswered, once the operators'
+    allowlist's default_after_h has passed since they were asked; None while they wait (no default_after_h, too
+    soon, a question without a default, or one whose answer changes the approved spec: those stay the operators')"""
+    h = policy().get("default_after_h")
+    qs = job.get("questions") or []
+    if h is None or not qs or not job.get("asked_at"):
+        return None
+    asked = datetime.datetime.strptime(job.get("asked_at"), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.UTC)
+    if (S.now() - asked).total_seconds() < h * 3600:
+        return None
+    got = read_answers(cs, job.get("asked_at"), qs, who)
+    left = [q for q in qs if q["id"] not in got]
+    if any(q["changes_spec"] or not q["default"] for q in left):
+        return None
+    at = S.now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dict(got, **{q["id"]: {"answer": f"(the recommended default, unanswered after {h:g} h) {q['default']}",
+                                  "by": "factory", "at": at} for q in left})
+
+
 def resume(job, who, approved_at, a):
     """a paused job's answers, once all are in; None while it waits. An answer to a question that changes the spec
-    needs an operator's approval (agent-ready) given after it: until then it waits, and says so once"""
+    needs an operator's approval (agent-ready) given after it: until then it waits, and says so once. With the
+    allowlist's default_after_h, a question left unanswered that long takes its recommended default (said once)"""
     kind, num = job.get("asked_on") or ["issue", job.get("request")]
     cs = comments_api(num)
     ans = answered(job, who, cs)
     if not ans:
-        return None
+        ans = defaulted(job, who, cs)
+        if not ans:
+            return None
+        took = [f"`{i}`: {v['answer']}" for i, v in ans.items() if v["by"] == "factory"]
+        say(FACTORY_REPO, kind, num, "**No answer came, so the factory took the recommended answers** "
+            "(the operators' `default_after_h`):\n\n" + "\n".join(f"- {t}" for t in took) +
+            "\n\nThe work goes on with them. To change one, say so here: a comment and `next-round` on the request "
+            "change course.", a, mark=f"<!-- factory:defaulted {job.id} {job.get('pauses')} -->")
     if any(q["changes_spec"] for q in job.get("questions") or []) and \
             (approved_at or "") <= max(x["at"] for x in ans.values()):
         say(FACTORY_REPO, kind, num, "An answer here changes the approved spec. An operator puts it into the spec "
@@ -2128,6 +2175,12 @@ def do_builder(n, a):
         m = st["m"]
         if st.get("left") and not round_job(n, k, m).get("left_at"):    # kept: later ticks no longer see them
             round_job(n, k, m).set(left=st["left"], left_at=st["at"])
+        if st.get("listen"):                            # (the operators' listen_stops = false): said, not stopped
+            say(FACTORY_REPO, "issue", n, f"**Listen when you can:** {st['listen']}. The factory goes on to "
+                f"{step_name(ap, m)} meanwhile (the operators' `listen_stops = false`); your verdict is "
+                "`tools/factory.py accept <PR> --listened`, and a comment with `next-round` changes course.", a,
+                mark=f"<!-- factory:listen {n} {k} {m - 1} -->")
+            S.notify("FM-1 factory", f"#{n}: {st['listen']}"[:200])
         if st.get("lifted"):
             label(FACTORY_REPO, "issue", n, a, remove=["next-milestone"])
     ap = dict(ap, milestone=m)
@@ -2462,19 +2515,52 @@ def fix_attempt(n, a, job, p, d, req, who, recheck, brief, subject, attempt, foo
         job.set(phase="rejected", violations=bad)
         raise Stop("the fixer's work broke the factory's rules, so nothing was published:\n\n" +
                    "\n".join(f"- {b}" for b in bad[:20]))
+    text, account = split_account(text)
     if not import_module(box, wt, d):
-        if stuck_human:
+        if account:
+            rewrite_account(n, account, a)
+            text += "\n\n*The pull request's description is rewritten from this run's account.*"
+        elif stuck_human:
             label(FACTORY_REPO, "pr", n, a, add=["needs-human"])
-        say(FACTORY_REPO, "pr", n, (text or "The fixer agent changed nothing.") + f"\n\n---\n*{footer}: no change.*",
-            a, mark=FIX_MARK.format(sha0))
+        say(FACTORY_REPO, "pr", n, (text or "The fixer agent changed nothing.") + f"\n\n---\n*{footer}: no change "
+            "to the module.*", a, mark=FIX_MARK.format(sha0))
         job.set(phase="no change")
         return
     trail = dict(trailers_of(wt, sha0), **{"Factory-Role": "fixer", "Factory-Attempt": attempt})
     c = commit(wt, subject, "", trail)
     check_trusted(job)
     ok, _ = S.verify(wt / "modules" / d, dock_tree("fm1-dock-verify"), HOME / "checks" / job.id)
-    job.set(phase="committed", commit=c, verdict="passes" if ok else "fails", body=text)
+    job.set(phase="committed", commit=c, verdict="passes" if ok else "fails", body=text, account=account)
     publish_fix(n, a, job, wt, branch, sha0, d, footer)
+
+
+ACCOUNT_HEAD = "## The pull request's account"
+
+
+def split_account(text):
+    """(the fixer's comment, its new account for the pull request's description or None): the account is what
+    follows a line ACCOUNT_HEAD, to the end"""
+    lines = (text or "").split("\n")
+    i = next((i for i, ln in enumerate(lines) if ln.strip() == ACCOUNT_HEAD), None)
+    if i is None:
+        return text, None
+    account = "\n".join(lines[i + 1:]).strip()
+    return "\n".join(lines[:i]).rstrip(), account or None
+
+
+def rewrite_account(n, account, a):
+    """pull request n's description with its account (the agent's part, above the dispatcher's table) replaced;
+    the table and a later milestone's first line stay the dispatcher's"""
+    body = (pr(FACTORY_REPO, n) or {}).get("body") or ""
+    cut = body.rfind("\n\n---\n| | |")
+    table = body[cut:] if cut >= 0 else ""
+    first = body.split("\n\n", 1)[0]
+    head = first + "\n\n" if first.startswith("*") and "earlier rounds' accounts" in first else ""  # publish_round's
+    new = head + account.strip() + table
+    if a.dry_run:
+        print(f"  (dry run) gh pr edit {n} --body (the fixer's account)")
+        return
+    S.gh("pr", "edit", str(n), "-R", FACTORY_REPO, "--body", postable(new))
 
 
 def publish_fix(n, a, job, wt, branch, sha0, d, footer):
@@ -2487,6 +2573,8 @@ def publish_fix(n, a, job, wt, branch, sha0, d, footer):
         build.set(pushed=sorted(set(build.get("pushed", [])) | {c}))         # recorded before: the factory's commit
     git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt)          # fast-forward only: never overwrites
     job.set(phase="pushed")
+    if job.get("account"):
+        rewrite_account(n, job.get("account"), a)
     say(FACTORY_REPO, "pr", n, (job.get("body") or "The fixer agent gave no account.") +
         f"\n\n---\n*{footer}; this Mac's check {job.get('verdict')} at {c[:7]}.*", a, mark=FIX_MARK.format(c))
 
