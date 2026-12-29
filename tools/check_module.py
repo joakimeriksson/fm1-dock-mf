@@ -659,10 +659,13 @@ def quiet_after(seg):
 
 
 def led_measure(a, path, t0, t1):
-    """led_state, leds_lit or led_after_ms from the harness's LED log ("MS NAME STATE [audio] [bad]")"""
+    """led_state, leds_lit or led_after_ms from the harness's LED log ("MS NAME STATE [audio] [bad]"), up to its line
+    "MS release": what release() turns off at the script's end is not the last phase's state"""
     rows = []
     for ln in (path.read_text().splitlines() if path.exists() else []):
         f = ln.split()
+        if f[1:] == ["release"]:
+            break
         if len(f) >= 3 and f[0].isdigit() and f[2].isdigit():
             rows.append((int(f[0]), f[1], int(f[2])))
     at_end = {}
